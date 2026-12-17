@@ -1,0 +1,5 @@
+initial_bankroll: 1000
+fractions: [0.25, 0.5, 1.0]
+edges: [0, 0.05, 0.10, 0.15, 0.20]
+caps: [0.05, 0.10]
+support: [0, 0.75, 0.90]

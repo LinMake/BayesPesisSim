@@ -1,0 +1,5 @@
+trials: 1000
+seed: 42
+bootstrap_draws: 2000
+trials_per_draw: 2048
+workers: 5

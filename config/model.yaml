@@ -1,0 +1,14 @@
+first_year: 2021
+first_prediction: 2023
+half_life_days: 365
+update_days: 7
+effect_scale: 1.2
+precision:
+  venue: 24
+  global: 100
+  team: 90
+  opp: 90
+  pitcher: 150
+  batter: 28
+  park: 250
+  season: 300

@@ -1,0 +1,8 @@
+numpy>=1.23,<1.25
+pandas>=1.4.4,<2
+pyarrow>=12,<13
+scipy>=1.10,<1.11
+numba>=0.57,<0.58
+threadpoolctl>=3
+PyYAML>=6
+matplotlib>=3.5,<3.9
