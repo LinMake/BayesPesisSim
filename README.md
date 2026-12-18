@@ -26,6 +26,7 @@ Read the [data contract](data/README.md) and create your ignored config/local.ya
 | 03_train_model.py | Build appearances, estimate run values and fit weekly player and team effects |
 | 04_simulate_matches.py | Produce rolling 2023–2026 forecasts |
 | 05_validate_model.py | Compare seasonal probability quality |
+| 05b_prepare_odds.py | Optional. Install with `conda install openpyxl`. Reads matches_2025.xlsx and superpesis_2026_odds_finished.xlsx from Downloads and creates local data/odds.csv |
 | 06_backtest_bankroll.py | Optional, requires odds. The default 2,000 uncertainty refits can take hours |
 | 07_predict_match.py | Replay a known fixture forecast using its archived starting lineup |
 
