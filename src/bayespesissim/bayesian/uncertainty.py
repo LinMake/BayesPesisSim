@@ -6,6 +6,7 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 from threadpoolctl import threadpool_limits
+from tqdm import tqdm
 from bayespesissim.bayesian.posterior import fit, panel
 from bayespesissim.config import MODEL, FEATURES, REPLAY, settings, matches
 from bayespesissim.simulation.batting_roles import run
@@ -76,9 +77,11 @@ def bootstrap(ids):
     folder.mkdir(parents=True, exist_ok=True)
     files = [folder / f"{i}.npy" for i in range(sim["bootstrap_draws"])]
     jobs = [(i, folder, ids) for i, path in enumerate(files) if not path.exists()]
-    if jobs:
-        with Pool(min(sim["workers"], len(jobs))) as pool:
-            for n, _ in enumerate(pool.imap_unordered(draw, jobs), 1):
-                if n == 1 or n % 10 == 0:
-                    print(f"Completed {n} of {len(jobs)} new refits", flush=True)
+    # Only the parent process writes progress. Cached draws count toward the total.
+    with tqdm(total=len(files), initial=len(files) - len(jobs),
+              desc="Bayesian refits", unit="refit") as bar:
+        if jobs:
+            with Pool(min(sim["workers"], len(jobs))) as pool:
+                for _ in pool.imap_unordered(draw, jobs):
+                    bar.update()
     return np.stack([np.load(path, allow_pickle=False) for path in files])

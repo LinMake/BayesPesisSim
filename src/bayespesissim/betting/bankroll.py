@@ -49,7 +49,7 @@ def settle(frame, home, away, edge, cap, fraction, initial):
     return bets[stakes > 0], wealth
 
 
-def backtest(frame, draws=None):
+def backtest(frame, draws=None, *, progress=None):
     """Reset each annual account and additionally report continuous wealth."""
     config = settings("betting")
     rows = []
@@ -87,6 +87,8 @@ def backtest(frame, draws=None):
                     tags = dict(support=support, edge=edge, cap=cap, fraction=fraction)
                     ledgers.append(bets.assign(**tags))
                     paths.append(balance.rename("balance").to_frame().assign(**tags))
+            if progress is not None:
+                progress.update()
     return (
         pd.DataFrame(rows, columns="year support edge cap fraction bets final drawdown".split()),
         pd.concat(ledgers),
