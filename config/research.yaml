@@ -1,0 +1,11 @@
+first_year: 2005
+last_year: 2026
+evaluation_years: [2023, 2024, 2025, 2026]
+priced_years: [2025, 2026]
+experiment: H00
+parent: null
+change: Freeze existing weekly forecasts before adding any older training history.
+reference: roles
+seed: 42
+paired_samples: 2000
+bins: 10

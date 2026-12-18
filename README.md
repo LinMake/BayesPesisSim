@@ -34,6 +34,11 @@ For example, run `.venv/Scripts/python scripts/07_predict_match.py 128925` after
 
 ## Research guide
 
+After step 05, run `scripts/08_audit_history.py` and `scripts/09_validate_research.py` with the same interpreter. They write new snapshots under outputs/research. Step 09 can reuse the optional local prices and completed step 06 checkpoints.
+
+- [Research plan and experiment sequence](docs/research-plan.md)
+- [Audit and validation runbook](docs/research-runbook.md)
+
 - [Model and code walkthrough](docs/model.md)
 - [Data integrity audit](docs/data-integrity.md)
 - [Historical rules and limitations](docs/roadmap.md)
