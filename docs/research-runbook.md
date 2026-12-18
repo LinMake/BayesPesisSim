@@ -50,3 +50,16 @@ To test another model, use a separate output directory containing the correspond
 For H00, step06_check.csv compares bets, final balances and drawdowns with the previous roles ledger if available. Expect 270/270 with the original 90-strategy grid and matching draws. Investigate differences before using the run as a baseline.
 
 See [the full research plan](research-plan.md) for promotion criteria and the experiment report template.
+
+## 10 and 11 — earlier history
+
+Run 10_build_history.py after 08. It reads the newest completed historical audit in the same output directory, selects dated phase 1 and 2 archives through 2020, and tests the extraction against 2021 before saving additional appearances. Unphased exports remain separate. Use the corrected audit with legacy_overlap.csv. The selection table covers all years for transparency. H00 retains every original 2021+ fixture including special formats.
+
+Run 11_history_study.py after 09 and 10 for 35 historical variants and one control. The matched 1,000-trial control must reproduce the archived roles forecasts. Use the default configuration for this regression. Select a smaller study from the project root using the following example with src on PYTHONPATH.
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+python -m pesisresearch.horizon --branches population roles --starts 2019 2005 --trials 1000
+```
+
+Only a snapshot containing manifest.json is complete. These studies report 30 common unfiltered strategies per model. The uncertainty draws of the original model cannot be used for variants.

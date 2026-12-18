@@ -38,6 +38,9 @@ After step 05, run `scripts/08_audit_history.py` and `scripts/09_validate_resear
 
 - [Research plan and experiment sequence](docs/research-plan.md)
 - [Audit and validation runbook](docs/research-runbook.md)
+- [Historical archive findings](docs/studies/archive.md)
+- [Frozen baseline results](docs/studies/H00.md)
+- [Controlled history experiments](docs/studies/H-design.md)
 
 - [Model and code walkthrough](docs/model.md)
 - [Data integrity audit](docs/data-integrity.md)

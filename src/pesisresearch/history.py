@@ -119,6 +119,9 @@ def inspect_game(g, row, players, aliases, problems, tags):
     scores, winner, seen, halves, _, _, flags, errors = replay(
         (gid, home, away, lineups, groups), year, phase, False
     )
+    official = [0 if pd.isna(v) else v for v in totals]
+    for i, label in enumerate(("first", "second", "super", "contest")):
+        row[label + "_difference"] = sum(abs(scores[j] - official[j]) for j in (2 * i, 2 * i + 1))
     row.update(
         score_ok=row["periods_present"]
         and list(scores) == [0 if pd.isna(v) else v for v in totals],
@@ -162,6 +165,20 @@ def read_results(path):
     frame = frame.iloc[:, :5]
     frame.columns = ["game_id", "date", "home_team", "away_team", "game_result"]
     return {k: v for k, v in frame.groupby("game_id")}
+
+
+def distinguish_copies(df):
+    """Keep legacy duplicates visible without vetoing independently verified phase rows."""
+    df = df.copy()
+    normal = df.phase.ne(-1)
+    keys = ["season", "game_id"]
+    others = pd.MultiIndex.from_frame(df.loc[normal & df.archive, keys])
+    df["legacy_overlap"] = ~normal & pd.MultiIndex.from_frame(df[keys]).isin(others)
+    df["source_duplicate"] = df.duplicate
+    df["duplicate"] = df.game_id.isna() | df["legacy_overlap"]
+    primary = ~df.legacy_overlap
+    df.loc[primary, "duplicate"] |= df.loc[primary].game_id.duplicated(keep=False)
+    return df
 
 
 def main():
@@ -319,11 +336,9 @@ def main():
     if not rows:
         raise ValueError("No matching archive or fixture rows. Check the catalogue and data_root.")
     df = pd.DataFrame(rows)
-    df["duplicate"] = (
-        df.game_id.duplicated(keep=False)
-        | df.game_id.isna()
-        | df.game_id.isin(ml.loc[ml.duplicate, "game_id"])
-    )
+    df["duplicate"] = df.game_id.duplicated(keep=False)
+    df = distinguish_copies(df)
+    df["duplicate"] |= df.game_id.isin(ml.loc[ml.duplicate, "game_id"])
     checks = (
         "ml_ok raw_ok score_ok winner_ok lineups_ok pitchers_ok team_ids_ok periods_present".split()
     )
@@ -354,6 +369,8 @@ def main():
         .reset_index(),
     )
     out.write("games", df)
+    out.write("legacy_overlap", df[df.legacy_overlap])
+    df = df[~df.legacy_overlap].copy()
     out.write("review", df[~df.warning_free | ~df.players_complete])
     out.write(
         "player_issues",
@@ -379,7 +396,8 @@ def main():
     ).split() + checks
     for col in cols:
         df[col] = df.get(col, 0)
-    totals = df[["year", "season", "phase"] + cols].fillna(0)
+    # Optional booleans mixed with missing values otherwise disappear in pandas 1.x sums.
+    totals = df[["year", "season", "phase"] + cols].fillna(0).astype("int64")
     out.write("coverage_phase", totals.groupby(["year", "season", "phase"]).sum().reset_index())
     annual = (
         totals.groupby("year")
