@@ -41,6 +41,7 @@ After step 05, run `scripts/08_audit_history.py` and `scripts/09_validate_resear
 - [Historical archive findings](docs/studies/archive.md)
 - [Frozen baseline results](docs/studies/H00.md)
 - [Controlled history experiments](docs/studies/H-design.md)
+- [Results for 35 historical variants and two selection checks](docs/studies/H-screen.md)
 
 - [Model and code walkthrough](docs/model.md)
 - [Data integrity audit](docs/data-integrity.md)

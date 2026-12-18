@@ -63,3 +63,13 @@ python -m pesisresearch.horizon --branches population roles --starts 2019 2005 -
 ```
 
 Only a snapshot containing manifest.json is complete. These studies report 30 common unfiltered strategies per model. The uncertainty draws of the original model cannot be used for variants.
+
+The following optional commands run the support decomposition, build sensitivity-only tables, compare those tables, and repeat the main comparisons with fresh independent seeds. Run them after step 11 from the repository root with the same interpreter. The replication runs millions of simulated matches.
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+python -m pesisresearch.support
+python -m pesisresearch.sensitivity
+python -c "from pesisresearch.sensitivity import compare; compare()"
+python -m pesisresearch.replication --names H00 H05_population H05_roles H03_abilities H05_abilities H05_combined
+```

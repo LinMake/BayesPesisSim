@@ -109,6 +109,9 @@ def estimates(a, first, branch):
         b = b[b.year >= 2021].copy()
     b["home"] = b.home.astype(float) - 0.5
     b["season"] = b.year
+    # Historical rows represent one appearance each. Only forecast rows use
+    # lineup exposure weights from posterior.panel.
+    b["w"] = 1.0
     b["venue"] = b["global"] = 1
     b["park"] = np.where(b.home > 0, b.team, b.opp)
     _, line = posterior.panel()
@@ -199,7 +202,7 @@ Structure errors include uncensored simulated turns versus observed scoring. Pla
     )
 
 
-def run(branches, trials, seed, starts):
+def run(branches, trials, seed, starts, resume=None):
     out = Snapshot("horizons")
     cfg = out.config["research"]
     cfg.update(
@@ -214,12 +217,38 @@ def run(branches, trials, seed, starts):
     g, _ = load_baseline(out)
     games = matches().loc[g.index]
     a = extended(out, completed(OUTPUT / "research", "appearances"))
+    if resume:
+        if (seed, trials) != (42, 1000):
+            raise ValueError("Only a baseline screen can resume")
+        previous = OUTPUT / "research" / resume
+        ref = pd.read_csv(out.source(previous / "H00.csv")).set_index("game_id")
+        np.testing.assert_allclose(ref.prob, g.roles, rtol=0, atol=1e-12)
+        old_scores = pd.read_csv(out.source(previous / "events.csv"))
+        old_structure = pd.read_csv(out.source(previous / "structure.csv"))
     frames = []
     scores = []
     names = []
     for first, branch in [(2021, "base")] + [(y, k) for k in branches for y in starts]:
         start = perf_counter()
         name = "H00" if first == 2021 else f"H{YEARS.index(first):02d}_{branch}"
+        if (
+            resume
+            and branch in ("base", "population", "roles", "skip", "joker")
+            and (previous / f"{name}.csv").exists()
+        ):
+            saved = pd.read_csv(out.source(previous / f"{name}.csv")).set_index(
+                "game_id", verify_integrity=True
+            )
+            saved_scores = old_scores[old_scores.model == name]
+            saved_structure = old_structure[old_structure.model == name]
+            if saved.index.equals(g.index) and len(saved_scores) == 4 and len(saved_structure) == 8:
+                g[name] = saved.prob
+                saved.to_csv(out.folder / f"{name}.csv")
+                names.append(name)
+                frames.append(saved_structure)
+                scores.extend(saved_scores.to_dict("records"))
+                print("Verified fixture order, reused", name, flush=True)
+                continue
         print(name, flush=True)
         fit, players = estimates(a, first, branch)
         season = []
@@ -264,5 +293,6 @@ if __name__ == "__main__":
     parser.add_argument("--starts", nargs="+", type=int, choices=YEARS[1:], default=YEARS[1:])
     parser.add_argument("--trials", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--resume")
     args = parser.parse_args()
-    run(args.branches, args.trials, args.seed, args.starts)
+    run(args.branches, args.trials, args.seed, args.starts, args.resume)
