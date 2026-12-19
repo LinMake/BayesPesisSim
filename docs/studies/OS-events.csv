@@ -1,0 +1,6 @@
+stage,unit,year,n,candidate,reference,mean_change,log_loss_delta,log_loss_low,log_loss_high,brier_delta,brier_low,brier_high
+OS42,event,all,27573,HB3out,HB3,0.0014956,-4.46e-05,-8.97e-05,3.3e-06,-2.22e-05,-4.36e-05,-6e-07
+OS42,event,2023,6849,HB3out,HB3,0.0015575,-5.63e-05,-0.0001485,3.93e-05,-2.67e-05,-6.71e-05,1.68e-05
+OS42,event,2024,6862,HB3out,HB3,0.0015239,-7.69e-05,-0.0001731,1.41e-05,-3.51e-05,-7.81e-05,5.6e-06
+OS42,event,2025,6968,HB3out,HB3,0.0014863,1.57e-05,-7.45e-05,0.000104,2.3e-06,-3.98e-05,4.4e-05
+OS42,event,2026,6894,HB3out,HB3,0.0014153,-6.16e-05,-0.0001556,3.28e-05,-2.96e-05,-7.4e-05,1.44e-05

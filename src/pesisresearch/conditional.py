@@ -114,13 +114,17 @@ def turn(base, joker, skip, theta, cursor, shift, extra, probs, totals):
 
 
 @njit(cache=True)
-def games(trials, seed, base, joker, skip, theta, effects, mode, shoot, extra, probs):
+def games(trials, seed, base, joker, skip, theta, effects, mode, shoot, extra, probs, paired=False):
     """Keep simulated batting order, random draws, stopping and tie rules fixed."""
     np.random.seed(seed)
     scores = np.zeros((len(theta), 5))
     slots = np.zeros((len(theta), 2, 12, 3))
     for k in range(len(theta)):
-        for _ in range(trials):
+        for rep in range(trials):
+            if paired:
+                # Reset only between complete match draws. A longer turn cannot
+                # desynchronize random numbers in every subsequent replication.
+                np.random.seed(seed + k * trials + rep)
             x = np.random.randn()
             h = effects[k, 0, 0] * x
             a = effects[k, 1, 0] * x + effects[k, 1, 1] * np.random.randn()

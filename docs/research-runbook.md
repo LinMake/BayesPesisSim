@@ -91,3 +91,4 @@ Read [the design](studies/advancement-design.md), [history replication](studies/
 
 After script 14 run `python -m pesisresearch.increments` for direct comparisons. See [batter shrinkage](studies/B.md) and [batter memory](studies/BT.md).
 See [hierarchical advancement results](studies/HB.md) and [reproduction commands](studies/HB-method.md) after the Beta screens.
+Follow with [simulation precision](studies/MC.md) and [out-specific skills directly on HB3](studies/OS.md).
