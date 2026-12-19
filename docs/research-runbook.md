@@ -90,3 +90,4 @@ Script 12 verifies the opportunity labels. Script 13 runs the 2021-onward contex
 Read [the design](studies/advancement-design.md), [history replication](studies/H-replication.md), [context](studies/E.md) and [population memory](studies/T.md). The production model remains unchanged.
 
 After script 14 run `python -m pesisresearch.increments` for direct comparisons. See [batter shrinkage](studies/B.md) and [batter memory](studies/BT.md).
+See [hierarchical advancement results](studies/HB.md) and [reproduction commands](studies/HB-method.md) after the Beta screens.
