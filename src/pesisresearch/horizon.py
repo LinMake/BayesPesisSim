@@ -186,6 +186,11 @@ def finish_study(out, g, names, events, structures):
     out.config["betting"]["support"] = [0]
     note = evaluate_bankroll(out, g, names)
     table = results[(results.year == "all") & (results.segment == "all")]
+    measured = (
+        "Conditional advancement is scored on observed tags. Slot totals merge substitutes with starting positions."
+        if (out.folder / "event_predictions.parquet").exists()
+        else "Joint event diagnostics condition on realized states and roles. Player totals not predicted."
+    )
     out.finish(
         f"""# {cfg['experiment']}
 
@@ -196,8 +201,8 @@ Reference {cfg['reference']}. {note}
 {table[['model','log_loss','brier','auc','ece','accuracy']].round(6).to_string(index=False)}
 ```
 
-All changes are exploratory. Joint event diagnostics condition on realized states and roles.
-Structure errors include uncensored simulated turns versus observed scoring. Player totals not predicted.
+All changes are exploratory. {measured}
+Structure errors include uncensored simulated turns versus observed scoring.
 """
     )
 

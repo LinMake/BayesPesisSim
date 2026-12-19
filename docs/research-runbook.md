@@ -73,3 +73,18 @@ python -m pesisresearch.sensitivity
 python -c "from pesisresearch.sensitivity import compare; compare()"
 python -m pesisresearch.replication --names H00 H05_population H05_roles H03_abilities H05_abilities H05_combined
 ```
+
+## First-base advancement studies
+
+Run 02b and 10 first, then use the same local configuration throughout.
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+python scripts/12_audit_opportunities.py
+python scripts/13_event_study.py
+python scripts/14_advancement_studies.py
+```
+
+Script 12 verifies the opportunity labels. Script 13 runs the 2021-onward context screen. Script 14 calculates the pre-2023 choices and repeats the population memory, player shrinkage and player memory screens in order. It reads the latest completed E snapshot. Use a separate output directory for a fresh research sequence. Each screen simulates 1,000 matches per fixture and candidate. Allow time for millions of simulations.
+
+Read [the design](studies/advancement-design.md), [history replication](studies/H-replication.md), [context](studies/E.md) and [population memory](studies/T.md). The production model remains unchanged.

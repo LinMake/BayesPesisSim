@@ -1,0 +1,153 @@
+"""Change P(success | recorded opportunity) in a single family of starting states.
+
+A separate simulation loop leaves the step-06 code fingerprint untouched. Its
+negative-control path must reproduce the original model exactly at the same seed.
+"""
+import numpy as np
+from numba import njit
+from bayespesissim.simulation.markov import grid
+from bayespesissim.simulation.transitions import kernel, expectancy
+from .horizon import groups
+
+
+def credit_tables(opportunities, train, base):
+    """Factor the role transition into three labels and conditional destinations.
+
+    Axis order is role, ability, outs, label, joint (runs, next state). Labels 0/1
+    denote confirmed failure/success. Category 2 preserves other appearances.
+    """
+    raw = np.zeros((4, 3, 3, 125))
+    part = opportunities
+    if len(part) != len(train[train["mask"] == 1]):
+        raise ValueError("Missing or duplicate label rows")
+    np.add.at(raw, (groups(part), part.outs, part.label, part.runs * 25 + part.t), 1)
+    pool = raw.sum(axis=0)
+    prior = pool / pool.sum((1, 2), keepdims=True)
+    smoothed = raw + 120 * prior[None, ...]
+    ev, _ = expectancy(kernel(train))
+    items = np.arange(125)
+    value = items // 25 + ev[items % 25] - ev[np.array([1, 9, 17]), None]
+    mass = (
+        smoothed[:, None, ...]
+        * np.exp(grid[:, None, None, None] * value[None, :, None, :])[None, ...]
+    )
+    mass /= mass.sum((3, 4), keepdims=True)
+    # Summing the latent labels must reproduce every entry of the frozen CDF.
+    np.testing.assert_allclose(
+        mass.sum(axis=3).cumsum(axis=-1), base[:, :, [1, 9, 17], :], atol=1e-12
+    )
+    total = mass.sum(axis=4)
+    if (total[:, :, :, :2] <= 0).any():
+        raise ValueError("Unsupported conditional outcome")
+    confirmed = total[:, :, :, :2].sum(axis=-1)
+    rate = total[:, :, :, 1] / confirmed
+    # Marginal CDF for q=0 and the change for each unit increase in q.
+    failure = mass[:, :, :, 0, :] / total[:, :, :, 0, None]
+    success = mass[:, :, :, 1, :] / total[:, :, :, 1, None]
+    intercept = (mass[:, :, :, 2, :] + confirmed[..., None] * failure).cumsum(axis=-1)
+    slope = (confirmed[..., None] * (success - failure)).cumsum(axis=-1)
+    np.testing.assert_allclose(
+        intercept + rate[..., None] * slope, base[:, :, [1, 9, 17], :], atol=1e-12
+    )
+    return intercept, slope, confirmed, rate
+
+
+@njit(cache=True)
+def choose(intercept, slope, q, u):
+    # Right-sided inverse CDF. Clamp the final bin against roundoff at 1.
+    left = 0
+    right = len(intercept) - 1
+    while left < right:
+        mid = (left + right) // 2
+        if u < intercept[mid] + q * slope[mid]:
+            right = mid
+        else:
+            left = mid + 1
+    return left
+
+
+@njit(cache=True)
+def turn(base, joker, skip, theta, cursor, shift, extra, probs, totals):
+    intercept, slope, confirmed, rate = extra
+    state = 0
+    used = 0
+    runs = 0
+    for _ in range(150):
+        slot = -1
+        u = np.random.random()
+        for idx in range(3):
+            if u < joker[state, cursor, idx]:
+                if not (used & (1 << idx)):
+                    slot = 9 + idx
+                    used |= 1 << idx
+                break
+        if slot < 0:
+            if state % 8 == 0:
+                u = np.random.random()
+                for idx in range(9):
+                    if u < skip[state // 8, cursor, idx]:
+                        cursor = (cursor + idx) % 9
+                        break
+            slot = cursor
+            cursor = (cursor + 1) % 9
+        j = max(0, min(260, round((shift + theta[slot] + 0.65) * 200)))
+        r = slot // 3
+        u = np.random.random()
+        if state % 8 == 1:
+            outs = state // 8
+            q = probs[slot, outs]
+            if q < 0:
+                q = rate[r, j, outs]
+                item = np.searchsorted(base[r, j, state], u, side="right")
+            else:
+                item = choose(intercept[r, j, outs], slope[r, j, outs], q, u)
+            totals[slot, 0] += 1
+            totals[slot, 1] += confirmed[r, j, outs]
+            totals[slot, 2] += confirmed[r, j, outs] * q
+        else:
+            item = np.searchsorted(base[r, j, state], u, side="right")
+        state = item % 25
+        runs += item // 25
+        if state == 24:
+            return runs, cursor
+    raise ValueError("Unfinished half")
+
+
+@njit(cache=True)
+def games(trials, seed, base, joker, skip, theta, effects, mode, shoot, extra, probs):
+    """Keep simulated batting order, random draws, stopping and tie rules fixed."""
+    np.random.seed(seed)
+    scores = np.zeros((len(theta), 5))
+    slots = np.zeros((len(theta), 2, 12, 3))
+    for k in range(len(theta)):
+        for _ in range(trials):
+            x = np.random.randn()
+            h = effects[k, 0, 0] * x
+            a = effects[k, 1, 0] * x + effects[k, 1, 1] * np.random.randn()
+            gap = 0
+            if mode[k] != 2:
+                for period in range(2):
+                    margin = 0
+                    i = 0
+                    j = 0
+                    for inning in range(4):
+                        u, i = turn(
+                            base, joker, skip, theta[k, 0], i, h, extra, probs[k, 0], slots[k, 0]
+                        )
+                        v, j = turn(
+                            base, joker, skip, theta[k, 1], j, a, extra, probs[k, 1], slots[k, 1]
+                        )
+                        margin += u - v
+                        scores[k, 1] += u
+                        scores[k, 2] += v
+                    gap += int(margin > 0) - int(margin < 0)
+            if gap == 0 and mode[k] != 1:
+                scores[k, 3] += 1
+                u, _ = turn(base, joker, skip, theta[k, 0], 0, h, extra, probs[k, 0], slots[k, 0])
+                v, _ = turn(base, joker, skip, theta[k, 1], 0, a, extra, probs[k, 1], slots[k, 1])
+                gap = u - v
+            if gap == 0:
+                scores[k, 4] += 1
+                gap = int(np.random.random() < shoot[k]) * 2 - 1
+            scores[k, 0] += gap > 0
+    return scores / trials, slots / trials
