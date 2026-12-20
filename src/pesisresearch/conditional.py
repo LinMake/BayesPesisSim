@@ -237,6 +237,8 @@ def turn(
                         accept = pressure[
                             left, 5 + 12 * state + 6 * (runs % 2) + 2 * outcome + pair
                         ]
+                        if pressure.shape[1] >= 9317 and pressure[0, 4]:
+                            accept *= pressure[left, 317 + 125 * state + item]
                     if np.random.random() < accept:
                         break
                     u = np.random.random()
@@ -258,6 +260,17 @@ def turn(
                 totals[left - 1, 120] += runs % 2 + item // 25 >= 2
                 totals[left - 1, 121] += state // 8 == 2
                 totals[left - 1, 122] += state // 8 == 2 and item % 25 == 24
+            if totals.shape[1] >= 132:
+                # Terminal transitions are capped at three outs. Wounds are
+                # latent labels conditional on the sampled joint destination.
+                added = item % 25 // 8 - state // 8
+                pos = 125 * state + item
+                totals[left - 1, 124] += added >= 2
+                totals[left - 1, 125] += added == 3
+                totals[left - 1, 126] += added
+                totals[left - 1, 127] += pressure[left, 3317 + pos]
+                totals[left - 1, 128] += pressure[left, 6317 + pos]
+                totals[left - 1, 129 + state // 8] += 1
             if (
                 pressure.shape[1] >= 317
                 and pressure[0, 3]
@@ -339,6 +352,8 @@ def games(
         if pressure is not None and pressure.shape[1] >= 317
         else (120 if pressure is not None else 116)
     )
+    if pressure is not None and pressure.shape[1] >= 9317:
+        width = 132
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]

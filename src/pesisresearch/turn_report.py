@@ -31,42 +31,56 @@ def actual(a):
     )
 
 
-def main():
-    out = Snapshot("TurnResults")
+def main(removals=False):
+    if removals:
+        from .removals import MODELS as models, tag
+    else:
+        models = MODELS
+    prefix = "Removal" if removals else "Turn"
+    out = Snapshot(prefix + "Results")
     root = OUTPUT / "research"
-    folder = completed(root, "TurnSim")
-    audit = completed(root, "TurnAudit")
-    control = completed(root, "RotationSim")
+    folder = completed(root, prefix + "Sim")
+    audit = completed(root, prefix + "Audit")
+    control = completed(root, "TurnSim" if removals else "RotationSim")
     archive = completed(root, "StoppingSim")
 
     def read(key, path=folder):
         return pd.read_csv(out.source(path / (key + ".csv")))
 
     def save(key, t):
-        out.write("turn-" + key, pd.DataFrame(t).round(7))
+        out.write(prefix.lower() + "-" + key, pd.DataFrame(t).round(7))
 
     g = read("forecasts")
+    if removals:
+        single = completed(root, "SinglePlaySim")
+        branch = completed(root, "SinglePlayAudit")
+        extra = read("forecasts", single)
+        pd.testing.assert_frame_equal(g[["game_id", "result"]], extra[["game_id", "result"]])
+        g["SinglePlay"] = extra.SinglePlay
+        models = [*models, "SinglePlay"]
+        save("single", read("params", branch))
     old = read("forecasts", archive)
     pd.testing.assert_frame_equal(g[["game_id", "result"]], old[["game_id", "result"]])
     if len(g) != 900 or g.game_id.duplicated().any():
         raise ValueError("Unexpected fixtures")
     g["Player"] = old.Player
     pairs = []
-    for i, name in enumerate(MODELS):
-        parent = MODELS[max(0, i - 1)]
-        for ref in dict.fromkeys(["Player", "Depth", parent]):
+    for i, name in enumerate(models):
+        parent = models[0] if name == "SinglePlay" else models[max(0, i - 1)]
+        for ref in dict.fromkeys(["Player", models[0], parent]):
             if ref != name:
                 pairs.append(
                     dict(model=name, reference=ref, **paired(g, name, ref, out.config["research"]))
                 )
     save("pairs", pairs)
     save("params", read("params", audit))
-    names = ["Player", *MODELS]
+    names = ["Player", *models]
     for key in ["metrics", "reference_strategy", "bankroll"]:
         t = pd.concat(
             [
                 read(key, archive).query("model=='Player'"),
                 read(key),
+                *([read(key, single)] if removals else []),
             ],
             ignore_index=True,
         )
@@ -84,11 +98,13 @@ def main():
     a = pd.read_parquet(out.source(MODEL / "states.parquet"))
     a = replay(a[(a.period < 2) & a.game_id.isin(g.game_id) & ~a.game_id.isin([76284, 76412])])
     a = annotate(out, a)
+    if removals:
+        a = tag(out, a)
     rows = []
     checks = []
     depth = []
     for year, batch in g.groupby("year"):
-        filename = f"{year}_Depth.csv"
+        filename = f"{year}_{models[0]}.csv"
         if (
             out.source(folder / filename).read_bytes()
             != out.source(control / filename).read_bytes()
@@ -100,6 +116,17 @@ def main():
             np.sort(b.game_id.unique()), np.sort(batch.game_id.to_numpy()[keep])
         )
         checks.append(dict(year=year, **actual(b)))
+        if removals:
+            checks[-1].update(
+                multi=b.multi.sum(),
+                triple=b.added.eq(3).sum(),
+                multi_play=b.max_play.ge(2).sum(),
+                runner_wounds=b.runner.sum(),
+                batter_wounds=b.batter_wound.sum(),
+                unknown=b.ambiguous.sum(),
+                runner_plays=b.wound.sum(),
+                both=(b.wound & b.risk).sum(),
+            )
         for left, d in b[b.left.between(1, 12)].groupby("left"):
             depth.append(
                 dict(
@@ -115,11 +142,21 @@ def main():
                     pair_plays=(d.pair > 0).sum(),
                 )
             )
+            if removals:
+                depth[-1].update(
+                    multi=d.multi.sum(),
+                    triple=d.added.eq(3).sum(),
+                    added=d.added.sum(),
+                    wound=d.wound.sum(),
+                    both=(d.wound & d.risk).sum(),
+                    zero=d.outs.eq(0).sum(),
+                    one=d.outs.eq(1).sum(),
+                )
         series = {
             "Observed": obs[obs.year == str(year)].set_index(["metric", "bin"]).Observed.to_dict()
         }
-        for name in MODELS:
-            path = audit
+        for name in models:
+            path = branch if name == "SinglePlay" else audit
             with np.load(out.source(path / f"{year}_{name}.npz")) as data:
                 np.testing.assert_array_equal(data["ids"], batch.game_id)
                 z = data["counts"][keep].sum(axis=(0, 1))
@@ -141,8 +178,21 @@ def main():
                         third_two=third_two,
                     )
                 )
+                if removals:
+                    multi, triple, added, wound, both, zero, one, check = z[left - 1, 124:132]
+                    np.testing.assert_allclose(check, two)
+                    np.testing.assert_allclose(outs + multi + triple, added)
+                    depth[-1].update(
+                        multi=multi,
+                        triple=triple,
+                        added=added,
+                        wound=wound,
+                        both=both,
+                        zero=zero,
+                        one=one,
+                    )
             table = summarize(z)
-            if (z[:, 123].sum() > 0) != (name in MODELS[2:]):
+            if (z[:, 123].sum() > 0) != (removals or name in models[2:]):
                 raise ValueError(f"Inactive or unexpected returns for {year} {name}")
             table["assigned_returns", 0] = z[:, 123].sum()
             table["pair_plays", 0] = z[:, 120].sum()
@@ -152,7 +202,7 @@ def main():
             # Attempts and successes are upstream proposal probabilities.
             # They are not adjusted for acceptance, so omit them here.
             series[name] = table
-        for key in series["Depth"]:
+        for key in series[models[0]]:
             if key[0] not in ("attempts", "successes"):
                 rows.append(
                     dict(
@@ -174,4 +224,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser()
+    parser.add_argument("--removals", action="store_true")
+    main(parser.parse_args().removals)

@@ -127,3 +127,5 @@ Continue with [fourth-inning and rotation tests](studies/stopping-method.md) and
 Next run the [remaining-batter experiments](studies/rotation-method.md) and compare [rotation, forecast and bankroll results](studies/rotation.md).
 
 Follow with [third outs, interrupted turns and extensions](studies/turn-method.md) and review the [matched results](studies/turns.md).
+
+Continue with [multiple outs, wounds and out accumulation](studies/removal-method.md) and the [rolling results](studies/removals.md).
