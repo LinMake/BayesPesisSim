@@ -93,6 +93,28 @@ def available_choice(cdf, used, u):
 
 
 @njit(cache=True)
+def last_joker(row, used, u):
+    """Condition the choice on an unused joker, with a uniform sparse fallback."""
+    mass = 0.0
+    count = 0
+    for i in range(3):
+        if not used & (1 << i):
+            mass += row[i] - (row[i - 1] if i else 0.0)
+            count += 1
+    if not count:
+        raise ValueError("No joker left")
+    x = u * (mass if mass > 0 else count)
+    last = -1
+    for i in range(3):
+        if not used & (1 << i):
+            last = i
+            x -= (row[i] - (row[i - 1] if i else 0.0)) if mass > 0 else 1.0
+            if x < 0:
+                return i
+    return last
+
+
+@njit(cache=True)
 def turn(
     base,
     joker,
@@ -107,11 +129,14 @@ def turn(
     available=False,
     attempt=False,
     inning=4,
+    need=-1,
+    rotation=False,
 ):
     intercept, slope, confirmed, rate = extra
     state = 0
     used = 0
     runs = 0
+    remaining = 9
     seen_third = False
     for _ in range(150):
         before = used
@@ -129,13 +154,22 @@ def turn(
                         slot = 9 + idx
                         used |= 1 << idx
                     break
+        # Once the regular order is exhausted only unused jokers can bat.
+        if rotation and remaining == 0 and slot < 0:
+            row = joker[state + (24 * used if joker.shape[0] > 24 else 0), cursor]
+            slot = 9 + last_joker(row, used, np.random.random())
+            used |= 1 << (slot - 9)
         if slot < 0:
             if state % 8 == 0:
                 u = np.random.random()
                 for idx in range(9):
                     if u < skip[state // 8, cursor, idx]:
+                        if rotation:
+                            idx = min(idx, remaining - 1)
+                            remaining -= idx
                         cursor = (cursor + idx) % 9
                         break
+            remaining -= 1
             slot = cursor
             cursor = (cursor + 1) % 9
         # Audit before the current batter consumes a slot. No random draws here.
@@ -180,13 +214,29 @@ def turn(
                 totals[slot, 64] += confirmed[r, j, outs]
                 totals[slot, 65] += confirmed[r, j, outs] * q
         state = item % 25
+        prior = runs
         runs += item // 25
-        if state == 24:
+        if rotation and runs // 2 > prior // 2:
+            remaining = 9
+        won = need >= 0 and runs >= need
+        exhausted = rotation and remaining == 0 and used == 7
+        if state == 24 or won or exhausted:
+            if totals.shape[1] >= 116 and inning < 4:
+                if won:
+                    totals[inning, 114] += 1
+                elif exhausted and state != 24:
+                    totals[inning, 115] += 1
             if totals.shape[1] > 9 and inning < 4:
                 totals[inning, 66 + min(6, runs)] += 1
                 totals[inning, 73] += runs
             return runs, cursor
     raise ValueError("Unfinished half")
+
+
+@njit(cache=True)
+def chase_target(deficit, previous_margin, playoff):
+    """Zero skips the reply. A tied period can clinch a no-points match."""
+    return max(0, deficit + int(not (playoff and previous_margin > 0)))
 
 
 @njit(cache=True, nogil=True)
@@ -208,11 +258,13 @@ def games(
     choices=None,
     audit=False,
     attempt=False,
+    rule=0,
+    playoffs=None,
 ):
-    """Keep simulated batting order, random draws, stopping and tie rules fixed."""
+    """Rule 0 archives the original path. Higher levels add order, fourth and rotation."""
     np.random.seed(seed)
     scores = np.zeros((len(theta), 5))
-    slots = np.zeros((len(theta), 2, 12, 114 if audit == 2 else (9 if audit else 3)))
+    slots = np.zeros((len(theta), 2, 12, 116 if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
         away_choices = joker if choices is None else choices[k, 1]
@@ -233,41 +285,46 @@ def games(
                     i = 0
                     j = 0
                     for inning in range(4):
-                        u, i = turn(
-                            base,
-                            home_choices,
-                            skip,
-                            theta[k, 0],
-                            i,
-                            h,
-                            extra,
-                            probs[k, 0],
-                            slots[k, 0],
-                            target,
-                            available,
-                            attempt,
-                            inning,
-                        )
-                        v, j = turn(
-                            base,
-                            away_choices,
-                            skip,
-                            theta[k, 1],
-                            j,
-                            a,
-                            extra,
-                            probs[k, 1],
-                            slots[k, 1],
-                            target,
-                            available,
-                            attempt,
-                            inning,
-                        )
-                        ph += u
-                        pa += v
-                        margin += u - v
-                        scores[k, 1] += u
-                        scores[k, 2] += v
+                        # Balance the opening side across paired draws. The
+                        # return period reverses it. Never read the actual toss.
+                        away_first = rule >= 1 and (rep + period) % 2 == 1
+                        for half in range(2):
+                            side = 1 - half if away_first else half
+                            need = -1
+                            if rule >= 2 and inning == 3 and half == 1:
+                                deficit = ph - pa if side else pa - ph
+                                need = chase_target(
+                                    deficit,
+                                    -gap if side else gap,
+                                    playoffs is not None and playoffs[k],
+                                )
+                                if need == 0:
+                                    break
+                            runs, cursor = turn(
+                                base,
+                                away_choices if side else home_choices,
+                                skip,
+                                theta[k, side],
+                                j if side else i,
+                                a if side else h,
+                                extra,
+                                probs[k, side],
+                                slots[k, side],
+                                target,
+                                available,
+                                attempt,
+                                inning,
+                                need,
+                                rule >= 3,
+                            )
+                            if side:
+                                j = cursor
+                                pa += runs
+                            else:
+                                i = cursor
+                                ph += runs
+                            scores[k, side + 1] += runs
+                    margin = ph - pa
                     if audit == 2:
                         slots[k, 0, period, 74 + min(12, ph)] += 1
                         slots[k, 1, period, 74 + min(12, pa)] += 1

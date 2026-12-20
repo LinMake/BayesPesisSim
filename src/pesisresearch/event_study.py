@@ -101,6 +101,7 @@ def run(
     target_base=1,
     policy=None,
     attempt=False,
+    exclude_rotation=False,
 ):
     out = Snapshot(label)
     cfg = out.config["research"]
@@ -142,16 +143,27 @@ def run(
     observations = []
     for year, fixtures in games.groupby("year"):
         inputs = engine.tables(year)
+        train = s[(s.year < year) & s.usable]
+
+        def historical(rows):
+            past = rows[rows.year < year]
+            if exclude_rotation:
+                # Only the last transition is censored, not the whole half.
+                past = past[~((past.t == 24) & (past.end == "rotation_candidate"))]
+            return past
+
+        if exclude_rotation:
+            train = historical(train)
+            inputs = (*inputs[:3], engine.kernels(train, True))
         extra = credit_tables(
-            tagged[tagged.year < year],
-            s[(s.year < year) & s.usable],
+            historical(tagged),
+            train,
             inputs[3],
             1 << (target_base - 1),
             attempt=attempt,
         )
         if target_base > 1:
-            train = s[(s.year < year) & s.usable]
-            a = credit_tables(first_tags[first_tags.year < year], train, inputs[3])
+            a = credit_tables(historical(first_tags), train, inputs[3])
             extra = tuple(np.concatenate([x, y], axis=2) for x, y in zip(a, extra))
         obs = tagged[tagged.year == year].copy()
         idx = q.year.eq(year).to_numpy()

@@ -121,3 +121,5 @@ python -m unittest discover -s tests
 ```
 
 StructureReport and ScorerResults contain the aggregate CSVs. Keep individual histories, prices and simulation traces local.
+
+Continue with [fourth-inning and rotation tests](studies/stopping-method.md) and review the [matched results and unresolved rotation discrepancy](studies/stopping.md).
