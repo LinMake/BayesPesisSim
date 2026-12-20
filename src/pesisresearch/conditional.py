@@ -132,6 +132,7 @@ def turn(
     need=-1,
     rotation=False,
     pressure=None,
+    skill=None,
 ):
     intercept, slope, confirmed, rate = extra
     state = 0
@@ -233,6 +234,20 @@ def turn(
                 totals[slot, 2] += confirmed[r, j, outs] * q
         else:
             item = np.searchsorted(base[r, j, state], u, side="right")
+        if skill is not None:
+            # Accept a full transition. A runner out can coexist with a
+            # successful batter. Keep the existing HB3 first-base proposal.
+            while np.random.random() >= skill[slot, state, item]:
+                u = np.random.random()
+                if state % 8 == 1 and probs[slot, state // 8] >= 0:
+                    item = choose(
+                        intercept[r, j, state // 8],
+                        slope[r, j, state // 8],
+                        probs[slot, state // 8],
+                        u,
+                    )
+                else:
+                    item = np.searchsorted(base[r, j, state], u, side="right")
         if pressure is not None and inning < 4:
             # Include the current batter. Skips have already consumed slots.
             left = remaining + 4 - (used & 1) - ((used >> 1) & 1) - ((used >> 2) & 1)
@@ -372,6 +387,7 @@ def games(
     rule=0,
     playoffs=None,
     pressure=None,
+    skills=None,
 ):
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation."""
     np.random.seed(seed)
@@ -438,6 +454,7 @@ def games(
                                 need,
                                 rule >= 3,
                                 pressure,
+                                None if skills is None else skills[k, side],
                             )
                             if side:
                                 j = cursor
