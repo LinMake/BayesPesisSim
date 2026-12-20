@@ -104,3 +104,4 @@ python -m pesisresearch.second --base 2 --repeat Context
 python -m pesisresearch.advance_diagnostics
 ```
 See [joker availability](studies/joker-availability.md) for the next isolated check and reproduction commands.
+For the next tactical experiments see [joker decisions](studies/joker-decisions.md) and [the reconstruction procedure](studies/joker-method.md).

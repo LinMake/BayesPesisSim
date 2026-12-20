@@ -97,7 +97,7 @@ def turn(base, joker, skip, theta, cursor, shift, extra, probs, totals, target=2
                 used |= 1 << idx
         else:
             for idx in range(3):
-                if u < joker[state, cursor, idx]:
+                if u < joker[state + (24 * used if joker.shape[0] > 24 else 0), cursor, idx]:
                     if not (used & (1 << idx)):
                         slot = 9 + idx
                         used |= 1 << idx
@@ -152,12 +152,15 @@ def games(
     paired=False,
     target=2,
     available=False,
+    choices=None,
 ):
     """Keep simulated batting order, random draws, stopping and tie rules fixed."""
     np.random.seed(seed)
     scores = np.zeros((len(theta), 5))
     slots = np.zeros((len(theta), 2, 12, 3))
     for k in range(len(theta)):
+        home_choices = joker if choices is None else choices[k, 0]
+        away_choices = joker if choices is None else choices[k, 1]
         for rep in range(trials):
             if paired:
                 # Reset only between complete match draws. A longer turn cannot
@@ -175,7 +178,7 @@ def games(
                     for inning in range(4):
                         u, i = turn(
                             base,
-                            joker,
+                            home_choices,
                             skip,
                             theta[k, 0],
                             i,
@@ -188,7 +191,7 @@ def games(
                         )
                         v, j = turn(
                             base,
-                            joker,
+                            away_choices,
                             skip,
                             theta[k, 1],
                             j,
@@ -207,7 +210,7 @@ def games(
                 scores[k, 3] += 1
                 u, _ = turn(
                     base,
-                    joker,
+                    home_choices,
                     skip,
                     theta[k, 0],
                     0,
@@ -220,7 +223,7 @@ def games(
                 )
                 v, _ = turn(
                     base,
-                    joker,
+                    away_choices,
                     skip,
                     theta[k, 1],
                     0,
