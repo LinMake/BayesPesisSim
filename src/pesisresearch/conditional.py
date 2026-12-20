@@ -138,6 +138,9 @@ def turn(
     used = 0
     runs = 0
     remaining = 9
+    resume = cursor < 0
+    if resume:
+        cursor = -cursor - 1
     seen_third = False
     for appearance in range(150):
         before = used
@@ -161,8 +164,12 @@ def turn(
             slot = 9 + last_joker(row, used, np.random.random())
             used |= 1 << (slot - 9)
         if slot < 0:
-            if state % 8 == 0 and not (
-                pressure is not None and inning < 4 and pressure[0, 0] > 0 and appearance == 0
+            if (
+                state % 8 == 0
+                and not resume
+                and not (
+                    pressure is not None and inning < 4 and pressure[0, 0] > 0 and appearance == 0
+                )
             ):
                 u = np.random.random()
                 for idx in range(9):
@@ -182,6 +189,7 @@ def turn(
                         break
             remaining -= 1
             slot = cursor
+            resume = False
             cursor = (cursor + 1) % 9
         # Audit before the current batter consumes a slot. No random draws here.
         if totals.shape[1] > 3 and state & 4:
@@ -220,7 +228,16 @@ def turn(
             if pressure[left, 4] > 0:
                 while True:
                     category = 2 * int(item % 25 // 8 > state // 8) + int(item >= 25)
-                    if np.random.random() < pressure[left, category]:
+                    accept = pressure[left, category]
+                    if pressure.shape[1] >= 317 and pressure[0, 2]:
+                        # Six joint outcomes per state and run parity. Retain
+                        # all runs and occupied bases on the accepted play.
+                        outcome = 2 if item % 25 == 24 else category // 2
+                        pair = int(runs % 2 + item // 25 >= 2)
+                        accept = pressure[
+                            left, 5 + 12 * state + 6 * (runs % 2) + 2 * outcome + pair
+                        ]
+                    if np.random.random() < accept:
                         break
                     u = np.random.random()
                     if state % 8 == 1 and probs[slot, state // 8] >= 0:
@@ -237,6 +254,22 @@ def turn(
                 totals[left - 1, 117] += item % 25 // 8 > state // 8
                 totals[left - 1, 118] += item >= 25
                 totals[left - 1, 119] += item % 25 == 24
+            if totals.shape[1] >= 124:
+                totals[left - 1, 120] += runs % 2 + item // 25 >= 2
+                totals[left - 1, 121] += state // 8 == 2
+                totals[left - 1, 122] += state // 8 == 2 and item % 25 == 24
+            if (
+                pressure.shape[1] >= 317
+                and pressure[0, 3]
+                and inning < 3
+                and slot < 9
+                and item % 25 == 24
+                and np.random.random() < pressure[slot + 1, 293 + state]
+            ):
+                # Encode a pending regular batter across this boundary only.
+                cursor = -slot - 1
+                if totals.shape[1] >= 124:
+                    totals[slot, 123] += 1
         # Optional regulation counters. No extra random draws.
         if totals.shape[1] > 9 and inning < 4:
             totals[slot, 9 + state] += 1
@@ -301,7 +334,11 @@ def games(
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation."""
     np.random.seed(seed)
     scores = np.zeros((len(theta), 5))
-    width = 120 if pressure is not None else 116
+    width = (
+        124
+        if pressure is not None and pressure.shape[1] >= 317
+        else (120 if pressure is not None else 116)
+    )
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]

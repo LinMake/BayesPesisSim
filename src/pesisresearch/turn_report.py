@@ -1,0 +1,177 @@
+"""Compare remaining-slot distributions and forecasts against archived controls."""
+import numpy as np
+import pandas as pd
+from bayespesissim.config import MODEL, OUTPUT
+from .archive import completed
+from .common import Snapshot
+from .metrics import paired
+from .rotation import replay
+from .turns import annotate, MODELS
+from .structure_report import summarize
+
+
+def actual(a):
+    for x, y in [("pairs", "pair"), ("raw_outs", "made"), ("raw_runs", "runs")]:
+        np.testing.assert_array_equal(a[x], a[y])
+    b = a[a.eligible]
+    return dict(
+        appearances=len(a),
+        runs=a.runs.sum(),
+        outs=a.made.sum(),
+        pairs=a.pair.sum(),
+        pair_plays=(a.pair > 0).sum(),
+        pair_on_third=((a.pair > 0) & a.third).sum(),
+        joker_pairs=a.loc[a.slot > 9, "pair"].sum(),
+        eligible=len(b),
+        returned=b.returned.sum(),
+        possible=b.interrupted.sum(),
+        possible_return=(b.interrupted & b.returned).sum(),
+        two_out_starts=a.outs.eq(2).sum(),
+        third_from_two=(a.outs.eq(2) & a.third).sum(),
+    )
+
+
+def main():
+    out = Snapshot("TurnResults")
+    root = OUTPUT / "research"
+    folder = completed(root, "TurnSim")
+    audit = completed(root, "TurnAudit")
+    control = completed(root, "RotationSim")
+    archive = completed(root, "StoppingSim")
+
+    def read(key, path=folder):
+        return pd.read_csv(out.source(path / (key + ".csv")))
+
+    def save(key, t):
+        out.write("turn-" + key, pd.DataFrame(t).round(7))
+
+    g = read("forecasts")
+    old = read("forecasts", archive)
+    pd.testing.assert_frame_equal(g[["game_id", "result"]], old[["game_id", "result"]])
+    if len(g) != 900 or g.game_id.duplicated().any():
+        raise ValueError("Unexpected fixtures")
+    g["Player"] = old.Player
+    pairs = []
+    for i, name in enumerate(MODELS):
+        parent = MODELS[max(0, i - 1)]
+        for ref in dict.fromkeys(["Player", "Depth", parent]):
+            if ref != name:
+                pairs.append(
+                    dict(model=name, reference=ref, **paired(g, name, ref, out.config["research"]))
+                )
+    save("pairs", pairs)
+    save("params", read("params", audit))
+    names = ["Player", *MODELS]
+    for key in ["metrics", "reference_strategy", "bankroll"]:
+        t = pd.concat(
+            [
+                read(key, archive).query("model=='Player'"),
+                read(key),
+            ],
+            ignore_index=True,
+        )
+        if key == "metrics":
+            t = t[t.segment == "all"]
+        if key == "bankroll":
+            grid = t.pivot(
+                index=["year", "fraction", "edge", "cap"], columns="model", values="final"
+            )[names]
+            if grid.shape != (90, len(names)) or grid.isna().any().any():
+                raise ValueError("Missing balance")
+            t = grid.round(2).reset_index()
+        save(key, t)
+    obs = read("structure", completed(root, "StructureReport"))
+    a = pd.read_parquet(out.source(MODEL / "states.parquet"))
+    a = replay(a[(a.period < 2) & a.game_id.isin(g.game_id) & ~a.game_id.isin([76284, 76412])])
+    a = annotate(out, a)
+    rows = []
+    checks = []
+    depth = []
+    for year, batch in g.groupby("year"):
+        filename = f"{year}_Depth.csv"
+        if (
+            out.source(folder / filename).read_bytes()
+            != out.source(control / filename).read_bytes()
+        ):
+            raise ValueError("Control mismatch")
+        keep = ~batch.game_id.isin([76284, 76412]).to_numpy()
+        b = a[a.year == year]
+        np.testing.assert_array_equal(
+            np.sort(b.game_id.unique()), np.sort(batch.game_id.to_numpy()[keep])
+        )
+        checks.append(dict(year=year, **actual(b)))
+        for left, d in b[b.left.between(1, 12)].groupby("left"):
+            depth.append(
+                dict(
+                    year=year,
+                    left=left,
+                    model="Observed",
+                    n=len(d),
+                    outs=d.risk.sum(),
+                    scores=d.runs.gt(0).sum(),
+                    third=(d.outs + d.made >= 3).sum(),
+                    two=d.outs.eq(2).sum(),
+                    third_two=(d.outs.eq(2) & d.third).sum(),
+                    pair_plays=(d.pair > 0).sum(),
+                )
+            )
+        series = {
+            "Observed": obs[obs.year == str(year)].set_index(["metric", "bin"]).Observed.to_dict()
+        }
+        for name in MODELS:
+            path = audit
+            with np.load(out.source(path / f"{year}_{name}.npz")) as data:
+                np.testing.assert_array_equal(data["ids"], batch.game_id)
+                z = data["counts"][keep].sum(axis=(0, 1))
+            np.testing.assert_allclose(z[0, 90:114].sum(), keep.sum())
+            np.testing.assert_allclose(z[:, 33:57].sum(), z[:, 73].sum())
+            np.testing.assert_allclose(z[:, 116].sum(), z[:, 9:33].sum())
+            for left, (n, outs, scores, third, pair, two, third_two) in enumerate(z[:, 116:123], 1):
+                depth.append(
+                    dict(
+                        year=year,
+                        left=left,
+                        model=name,
+                        n=n,
+                        outs=outs,
+                        scores=scores,
+                        third=third,
+                        pair_plays=pair,
+                        two=two,
+                        third_two=third_two,
+                    )
+                )
+            table = summarize(z)
+            if (z[:, 123].sum() > 0) != (name in MODELS[2:]):
+                raise ValueError(f"Inactive or unexpected returns for {year} {name}")
+            table["assigned_returns", 0] = z[:, 123].sum()
+            table["pair_plays", 0] = z[:, 120].sum()
+            series["Observed"]["pair_plays", 0] = (b.pair > 0).sum()
+            table["chase_stops", 0] = z[:, 114].sum()
+            table["extra_rotation_stops", 0] = z[:, 115].sum()
+            # Attempts and successes are upstream proposal probabilities.
+            # They are not adjusted for acceptance, so omit them here.
+            series[name] = table
+        for key in series["Depth"]:
+            if key[0] not in ("attempts", "successes"):
+                rows.append(
+                    dict(
+                        year=year,
+                        metric=key[0],
+                        bin=key[1],
+                        **{m: x.get(key, np.nan) for m, x in series.items()},
+                    )
+                )
+    for label, records, keys in [
+        ("structure", rows, ["metric", "bin"]),
+        ("depth", depth, ["model", "left"]),
+    ]:
+        df = pd.DataFrame(records)
+        total = df.drop(columns="year").groupby(keys).sum(min_count=1).reset_index()
+        save(label, pd.concat([df, total.assign(year="all")]))
+    save("replay", checks)
+    out.finish("Control and structural checks passed. Depth counts refer to regulation only.")
+
+
+if __name__ == "__main__":
+    main()
