@@ -70,7 +70,7 @@ def point_rate(weights, theta, extra):
     _, _, _, rate = extra
     slots = np.arange(12) // 3
     k = np.clip(np.rint((theta[:, :, :12] + 0.65) * 200), 0, 260).astype(int)
-    return rate[slots, k] if np.all(weights == -1) else weights
+    return rate[slots, k][..., -3:] if np.all(weights[..., -3:] == -1) else weights[..., -3:]
 
 
 def simulations(year, fixtures, trials, seed, inputs, extra, weights):
@@ -91,7 +91,7 @@ def simulations(year, fixtures, trials, seed, inputs, extra, weights):
     return outcome, result["slots"], result["q"]
 
 
-def run(methods, trials, seed, label="E", forecast=template, first=2021):
+def run(methods, trials, seed, label="E", forecast=template, first=2021, target_base=1):
     out = Snapshot(label)
     cfg = out.config["research"]
     cfg.update(
@@ -108,11 +108,21 @@ def run(methods, trials, seed, label="E", forecast=template, first=2021):
     s = pd.read_parquet(out.source(MODEL / "states.parquet"))
     tagged, data = sources(out)
     q = query_frame(out, games)
+    if target_base > 1:
+        from .second import second_sources, first_forecast
+
+        cfg.update(
+            reference="HB3",
+            change=f"Only conditional success from base {target_base}, with HB3 on first.",
+        )
+        first_tags = tagged
+        first_rates = first_forecast(data, q)
+        tagged, data = second_sources(out, target_base)
     weights = forecast(out, methods, data[data.year >= first], q)
     if list(weights) != list(methods):
         raise ValueError("Unexpected model list")
     for name, w in weights.items():
-        if name != "H00" and not np.all((w >= 0) & (w <= 1)):
+        if name != cfg["reference"] and not np.all((w >= 0) & (w <= 1)):
             raise ValueError(f"Invalid rates for {name}")
     events = []
     structures = []
@@ -120,7 +130,16 @@ def run(methods, trials, seed, label="E", forecast=template, first=2021):
     observations = []
     for year, fixtures in games.groupby("year"):
         inputs = engine.tables(year)
-        extra = credit_tables(tagged[tagged.year < year], s[(s.year < year) & s.usable], inputs[3])
+        extra = credit_tables(
+            tagged[tagged.year < year],
+            s[(s.year < year) & s.usable],
+            inputs[3],
+            1 << (target_base - 1),
+        )
+        if target_base > 1:
+            train = s[(s.year < year) & s.usable]
+            a = credit_tables(first_tags[first_tags.year < year], train, inputs[3])
+            extra = tuple(np.concatenate([x, y], axis=2) for x, y in zip(a, extra))
         obs = tagged[tagged.year == year].copy()
         idx = q.year.eq(year).to_numpy()
         batch = q[idx].copy()
@@ -133,11 +152,17 @@ def run(methods, trials, seed, label="E", forecast=template, first=2021):
             raise ValueError("No matching pregame forecast")
         seen["starter"] = batch.batter.to_numpy()[join]
         print(year, len(fixtures), len(seen), flush=True)
+        previous = None
         for name, val in weights.items():
             w = np.ascontiguousarray(val[idx].reshape(-1, 2, 12, 3))
-            result, slots, rates = simulations(
-                year, fixtures, trials, seed + int(year), inputs, extra, w
-            )
+            if target_base > 1:
+                w = np.concatenate([first_rates[idx].reshape(w.shape), w], axis=-1)
+            # Equal weighting can win the population screen and duplicate context.
+            if previous is None or not np.array_equal(previous, w):
+                result, slots, rates = simulations(
+                    year, fixtures, trials, seed + int(year), inputs, extra, w
+                )
+                previous = w
             if name == "H00" and trials == 1000 and seed == 42:
                 np.testing.assert_allclose(
                     result.prob, g.loc[fixtures.index, "roles"], atol=1e-12, rtol=0

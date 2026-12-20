@@ -7,11 +7,12 @@ from bayespesissim.data.appearances import HALF_KEYS
 from .common import Snapshot
 
 
-def labels(out):
-    """Match the credited runner to the player occupying first at the start."""
+def labels(out, base=1):
+    """Match the credited runner to the player on the selected base at the start."""
+    before = {1: "first_before", 2: "second_before", 3: "third_before"}[base]
     keys = HALF_KEYS + ["appearance"]
     s = pd.read_parquet(out.source(MODEL / "states.parquet"))
-    s = s[s.usable & s["mask"].eq(1)].copy()
+    s = s[s.usable & s["mask"].eq(1 << (base - 1))].copy()
     s = s.drop(columns="success")
     paths = sorted((REPLAY / "plays").glob("*.parquet"))
     plays = pd.concat(
@@ -19,7 +20,7 @@ def labels(out):
             pd.read_parquet(
                 out.source(p),
                 columns=keys
-                + ["sequence", "first_before", "second_after", "third_after", "batter", "kind"],
+                + ["sequence", before, "second_after", "third_after", "batter", "kind"],
             )
             for p in paths
         ],
@@ -31,18 +32,16 @@ def labels(out):
     events = pd.read_parquet(out.source(AUDIT / "events.parquet")).rename(
         columns={"gid": "game_id", "seq": "sequence"}
     )
-    events = events[(events.point == 1) & (events.period < 3) & (events.action != "osc")].copy()
+    events = events[(events.point == base) & (events.period < 3) & (events.action != "osc")].copy()
     if not (events.success + events.fail == 1).all():
         raise ValueError("Ambiguous advance coding")
     # Use the first snapshot, including empty bases. groupby.first would skip missing IDs.
-    initial = plays.drop_duplicates(keys)[keys + ["first_before"]].rename(
-        columns={"first_before": "runner"}
-    )
+    initial = plays.drop_duplicates(keys)[keys + [before]].rename(columns={before: "runner"})
     s = s.merge(initial, on=keys, validate="1:1", how="left")
     if s.runner.isna().any():
         raise ValueError("Unidentified starting runner")
     joined = plays.merge(
-        events[["game_id", "sequence", "action", "success", "actor", "b"]],
+        events[["game_id", "sequence", "action", "success", "actor", "b", "run"]],
         on=["game_id", "sequence"],
         how="left",
         validate="1:m",
@@ -51,9 +50,11 @@ def labels(out):
     if joined.loc[joined.b.notna()].eval("b!=batter").any():
         raise ValueError("Batter mismatch at event join")
     joined["identity_error"] = joined.success.notna() & joined.actor.ne(joined.runner)
-    joined["advanced"] = joined.runner.eq(joined.second_after) | joined.runner.eq(
+    joined["advanced"] = ((base == 1) & joined.runner.eq(joined.second_after)) | joined.runner.eq(
         joined.third_after
     )
+    if base == 3:
+        joined["advanced"] = joined.runner.eq(joined.actor) & joined.run.eq(1)
     joined["pickoff"] = joined.action.eq("paloi kärpäsenä")
     grouped = joined.groupby(keys).agg(
         tags=("success", "count"),
@@ -63,7 +64,9 @@ def labels(out):
         pickoff=("pickoff", "max"),
     )
     s = s.merge(grouped, on=keys, how="left", validate="1:1")
-    s["proxy"] = (s.runs > 0) | ((s.t & 6) > 0)
+    s["proxy"] = (s.runs > 0) | ((s.t & (6 if base == 1 else 4)) > 0)
+    if base == 3:
+        s["proxy"] = s.runs > 0
     # Never label an unrecorded attempt as a failure. Preserve this third category
     # when conditioning the existing transition simulator on the recorded outcome.
     s["confirmed"] = (s.tags == 1) & ~s.identity_error & ~s.pickoff

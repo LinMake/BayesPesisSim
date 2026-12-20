@@ -21,7 +21,7 @@ NAMES = ["HB1", "HB2", "HB3", "HB4", "HB5"]
 
 
 @njit
-def filter_events(ids, block, years, base, outcomes, query, scale, winter):
+def filter_events(ids, block, years, base, outcomes, query, scale, winter, half=1825.0):
     """One-step logistic updates. Query rows precede all training rows of their week."""
     n = ids.max() + 1
     mu = np.zeros((4, n))
@@ -41,9 +41,7 @@ def filter_events(ids, block, years, base, outcomes, query, scale, winter):
                 var[k, a] = scale[k] ** 2
             elif last[k, a] != block[i]:
                 # Stationary AR(1) prior. Inactivity restores prior uncertainty.
-                rho = 2.0 ** ((last[k, a] - block[i]) / 1825.0) * winter ** (
-                    years[i] - season[k, a]
-                )
+                rho = 2.0 ** ((last[k, a] - block[i]) / half) * winter ** (years[i] - season[k, a])
                 mu[k, a] *= rho
                 var[k, a] = rho * rho * var[k, a] + (1.0 - rho * rho) * scale[k] ** 2
             last[k, a] = block[i]
@@ -67,7 +65,7 @@ def filter_events(ids, block, years, base, outcomes, query, scale, winter):
     return result
 
 
-def prepare(h, q):
+def prepare(h, q, level=4, memory=730):
     # Estimate historical difficulty from earlier weeks, never from the outcome itself.
     days, blocks = calendar(h)
     _, future = calendar(q)
@@ -75,8 +73,8 @@ def prepare(h, q):
         raise ValueError("Unsorted inputs")
     baseline = np.full(len(h), 0.5)
     valid = blocks > days.min()
-    baseline[valid] = frequencies(h, h[valid], 4, 730)
-    prior = frequencies(h, q, 4, 730)
+    baseline[valid] = frequencies(h, h[valid], level, memory)
+    prior = frequencies(h, q, level, memory)
     p = np.clip(np.r_[prior, baseline], 0.001, 0.999)
     frame = pd.concat([q, h], ignore_index=True)
     time = np.r_[future, blocks]
@@ -96,9 +94,9 @@ def prepare(h, q):
     )
 
 
-def predict(inputs, params):
+def predict(inputs, params, half=1825.0):
     b, p, d, w, s = params
-    return filter_events(*inputs, np.array([b, p, d, s], float), w)
+    return filter_events(*inputs, np.array([b, p, d, s], float), w, half)
 
 
 def forecast(out, methods, history, q):
