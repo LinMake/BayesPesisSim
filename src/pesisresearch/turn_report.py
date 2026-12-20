@@ -31,17 +31,20 @@ def actual(a):
     )
 
 
-def main(removals=False):
-    if removals:
+def main(removals=False, early=False):
+    if early:
+        from .early import MODELS as models, positions
+        from .removals import tag
+    elif removals:
         from .removals import MODELS as models, tag
     else:
         models = MODELS
-    prefix = "Removal" if removals else "Turn"
+    prefix = "Early" if early else "Removal" if removals else "Turn"
     out = Snapshot(prefix + "Results")
     root = OUTPUT / "research"
     folder = completed(root, prefix + "Sim")
     audit = completed(root, prefix + "Audit")
-    control = completed(root, "TurnSim" if removals else "RotationSim")
+    control = completed(root, "RemovalSim" if early else "TurnSim" if removals else "RotationSim")
     archive = completed(root, "StoppingSim")
 
     def read(key, path=folder):
@@ -98,8 +101,19 @@ def main(removals=False):
     a = pd.read_parquet(out.source(MODEL / "states.parquet"))
     a = replay(a[(a.period < 2) & a.game_id.isin(g.game_id) & ~a.game_id.isin([76284, 76412])])
     a = annotate(out, a)
-    if removals:
+    if early or removals:
         a = tag(out, a)
+    opening = []
+    fields = [
+        "n",
+        "outs_before",
+        "none_before",
+        "first_out",
+        "batter_wound",
+        "eligible",
+        "skips",
+        "positions_skipped",
+    ]
     rows = []
     checks = []
     depth = []
@@ -116,7 +130,24 @@ def main(removals=False):
             np.sort(b.game_id.unique()), np.sort(batch.game_id.to_numpy()[keep])
         )
         checks.append(dict(year=year, **actual(b)))
-        if removals:
+        if early:
+            regular = positions(b)
+            for rank, d in regular[regular.order < 3].groupby("order"):
+                eligible = d[d.known]
+                counts = [
+                    len(d),
+                    d.outs.sum(),
+                    d.outs.eq(0).sum(),
+                    (d.outs.eq(0) & d.risk).sum(),
+                    d.batter_wound.gt(0).sum(),
+                    len(eligible),
+                    eligible.skip.gt(0).sum(),
+                    eligible.skip.sum(),
+                ]
+                opening.append(
+                    dict(year=year, model="Observed", rank=rank + 1, **dict(zip(fields, counts)))
+                )
+        if early or removals:
             checks[-1].update(
                 multi=b.multi.sum(),
                 triple=b.added.eq(3).sum(),
@@ -142,7 +173,7 @@ def main(removals=False):
                     pair_plays=(d.pair > 0).sum(),
                 )
             )
-            if removals:
+            if early or removals:
                 depth[-1].update(
                     multi=d.multi.sum(),
                     triple=d.added.eq(3).sum(),
@@ -163,6 +194,13 @@ def main(removals=False):
             np.testing.assert_allclose(z[0, 90:114].sum(), keep.sum())
             np.testing.assert_allclose(z[:, 33:57].sum(), z[:, 73].sum())
             np.testing.assert_allclose(z[:, 116].sum(), z[:, 9:33].sum())
+            if early:
+                if not (z[0, 132] >= z[1, 132] >= z[2, 132] > 0):
+                    raise ValueError("Invalid regular appearance counts")
+                for rank, counts in enumerate(z[:3, 132:140], 1):
+                    opening.append(
+                        dict(year=year, model=name, rank=rank, **dict(zip(fields, counts)))
+                    )
             for left, (n, outs, scores, third, pair, two, third_two) in enumerate(z[:, 116:123], 1):
                 depth.append(
                     dict(
@@ -178,7 +216,7 @@ def main(removals=False):
                         third_two=third_two,
                     )
                 )
-                if removals:
+                if early or removals:
                     multi, triple, added, wound, both, zero, one, check = z[left - 1, 124:132]
                     np.testing.assert_allclose(check, two)
                     np.testing.assert_allclose(outs + multi + triple, added)
@@ -192,7 +230,7 @@ def main(removals=False):
                         one=one,
                     )
             table = summarize(z)
-            if (z[:, 123].sum() > 0) != (removals or name in models[2:]):
+            if (z[:, 123].sum() > 0) != (early or removals or name in models[2:]):
                 raise ValueError(f"Inactive or unexpected returns for {year} {name}")
             table["assigned_returns", 0] = z[:, 123].sum()
             table["pair_plays", 0] = z[:, 120].sum()
@@ -215,6 +253,7 @@ def main(removals=False):
     for label, records, keys in [
         ("structure", rows, ["metric", "bin"]),
         ("depth", depth, ["model", "left"]),
+        *([("regular", opening, ["model", "rank"])] if early else []),
     ]:
         df = pd.DataFrame(records)
         total = df.drop(columns="year").groupby(keys).sum(min_count=1).reset_index()
@@ -227,5 +266,7 @@ if __name__ == "__main__":
     from argparse import ArgumentParser
 
     parser = ArgumentParser()
-    parser.add_argument("--removals", action="store_true")
-    main(parser.parse_args().removals)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--removals", action="store_true")
+    group.add_argument("--early", action="store_true")
+    main(**vars(parser.parse_args()))

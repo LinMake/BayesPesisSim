@@ -129,3 +129,5 @@ Next run the [remaining-batter experiments](studies/rotation-method.md) and comp
 Follow with [third outs, interrupted turns and extensions](studies/turn-method.md) and review the [matched results](studies/turns.md).
 
 Continue with [multiple outs, wounds and out accumulation](studies/removal-method.md) and the [rolling results](studies/removals.md).
+
+Next run the [early batting experiments](studies/early-method.md) and compare [first outs, batter wounds and tactical skips](studies/early.md).

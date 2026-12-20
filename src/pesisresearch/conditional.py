@@ -138,11 +138,14 @@ def turn(
     used = 0
     runs = 0
     remaining = 9
+    regular = 0
+    opening = pressure is not None and pressure.shape[1] >= 15560 and inning < 4
     resume = cursor < 0
     if resume:
         cursor = -cursor - 1
     seen_third = False
     for appearance in range(150):
+        jumped = 0
         before = used
         slot = -1
         u = np.random.random()
@@ -173,9 +176,19 @@ def turn(
             ):
                 u = np.random.random()
                 for idx in range(9):
-                    if u < skip[state // 8, cursor, idx]:
+                    cutoff = skip[state // 8, cursor, idx]
+                    if (
+                        pressure is not None
+                        and opening
+                        and pressure[0, 6]
+                        and regular < 3
+                        and (regular > 0 or inning == 0)
+                    ):
+                        cutoff = pressure[regular, 15317 + 81 * (state // 8) + 9 * cursor + idx]
+                    if u < cutoff:
                         if rotation:
                             idx = min(idx, remaining - 1)
+                            jumped = idx
                             # Sensitivity: keep the actual opening choice, but
                             # anchor the nine slots to the first regular drawn.
                             if not (
@@ -239,6 +252,8 @@ def turn(
                         ]
                         if pressure.shape[1] >= 9317 and pressure[0, 4]:
                             accept *= pressure[left, 317 + 125 * state + item]
+                        if opening and regular < 3 and slot < 9:
+                            accept *= pressure[regular, 9317 + 125 * state + item]
                     if np.random.random() < accept:
                         break
                     u = np.random.random()
@@ -283,6 +298,20 @@ def turn(
                 cursor = -slot - 1
                 if totals.shape[1] >= 124:
                     totals[slot, 123] += 1
+        if pressure is not None and opening and slot < 9:
+            if regular < 3 and totals.shape[1] >= 140:
+                # Count the actual first three regular appearances, regardless
+                # of intervening jokers, skipped positions or run-pair resets.
+                totals[regular, 132] += 1
+                totals[regular, 133] += state // 8
+                totals[regular, 134] += state < 8
+                totals[regular, 135] += state < 8 and item % 25 >= 8
+                totals[regular, 136] += pressure[regular, 12317 + 125 * state + item]
+                if state % 8 == 0 and (regular or inning == 0):
+                    totals[regular, 137] += 1
+                    totals[regular, 138] += jumped > 0
+                    totals[regular, 139] += jumped
+            regular += 1
         # Optional regulation counters. No extra random draws.
         if totals.shape[1] > 9 and inning < 4:
             totals[slot, 9 + state] += 1
@@ -354,6 +383,8 @@ def games(
     )
     if pressure is not None and pressure.shape[1] >= 9317:
         width = 132
+    if pressure is not None and pressure.shape[1] >= 15560:
+        width = 140
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
