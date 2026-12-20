@@ -92,7 +92,15 @@ def simulations(year, fixtures, trials, seed, inputs, extra, weights):
 
 
 def run(
-    methods, trials, seed, label="E", forecast=template, first=2021, target_base=1, policy=None
+    methods,
+    trials,
+    seed,
+    label="E",
+    forecast=template,
+    first=2021,
+    target_base=1,
+    policy=None,
+    attempt=False,
 ):
     out = Snapshot(label)
     cfg = out.config["research"]
@@ -139,6 +147,7 @@ def run(
             s[(s.year < year) & s.usable],
             inputs[3],
             1 << (target_base - 1),
+            attempt=attempt,
         )
         if target_base > 1:
             train = s[(s.year < year) & s.usable]
@@ -148,7 +157,11 @@ def run(
         idx = q.year.eq(year).to_numpy()
         batch = q[idx].copy()
         keys = ["game_id", "home", "slot", "outs"]
-        seen = obs[obs.confirmed].copy()
+        if attempt:
+            seen = obs.copy()
+            seen["label"] = seen.confirmed.astype(int)
+        else:
+            seen = obs[obs.confirmed].copy()
         join = pd.MultiIndex.from_frame(batch[keys]).get_indexer(
             pd.MultiIndex.from_frame(seen[keys])
         )

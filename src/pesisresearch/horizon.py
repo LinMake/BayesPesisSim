@@ -191,6 +191,8 @@ def finish_study(out, g, names, events, structures):
         if (out.folder / "event_predictions.parquet").exists()
         else "Joint event diagnostics condition on realized states and roles. Player totals not predicted."
     )
+    if cfg["experiment"] == "Attempts":
+        measured = "Recorded attempt presence is scored on all lone-third starts. Slot totals include substitutes."
     out.finish(
         f"""# {cfg['experiment']}
 

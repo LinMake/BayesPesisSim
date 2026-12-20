@@ -105,3 +105,4 @@ python -m pesisresearch.advance_diagnostics
 ```
 See [joker availability](studies/joker-availability.md) for the next isolated check and reproduction commands.
 For the next tactical experiments see [joker decisions](studies/joker-decisions.md) and [the reconstruction procedure](studies/joker-method.md).
+Continue with [scoring joker timing and attempts](studies/attempts.md) and [the matched experiment commands](studies/attempt-method.md).

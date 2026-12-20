@@ -10,7 +10,7 @@ from bayespesissim.simulation.transitions import kernel, expectancy
 from .horizon import groups
 
 
-def credit_tables(opportunities, train, base, mask=1):
+def credit_tables(opportunities, train, base, mask=1, attempt=False):
     """Factor the role transition into three labels and conditional destinations.
 
     Axis order is role, ability, outs, label, joint (runs, next state). Labels 0/1
@@ -48,6 +48,17 @@ def credit_tables(opportunities, train, base, mask=1):
     np.testing.assert_allclose(
         intercept + rate[..., None] * slope, base[:, :, states, :], atol=1e-12
     )
+    if attempt:
+        # Keep each conditional distribution fixed, including the skill tilt.
+        # Switch the interpolation axis to the probability of a recorded attempt.
+        other = mass[:, :, :, 2, :] / total[:, :, :, 2, None]
+        recorded = (mass[:, :, :, 0, :] + mass[:, :, :, 1, :]) / confirmed[..., None]
+        intercept = other.cumsum(axis=-1)
+        slope = (recorded - other).cumsum(axis=-1)
+        np.testing.assert_allclose(
+            intercept + confirmed[..., None] * slope, base[:, :, states, :], atol=1e-12
+        )
+        return intercept, slope, rate, confirmed
     return intercept, slope, confirmed, rate
 
 
@@ -82,12 +93,27 @@ def available_choice(cdf, used, u):
 
 
 @njit(cache=True)
-def turn(base, joker, skip, theta, cursor, shift, extra, probs, totals, target=2, available=False):
+def turn(
+    base,
+    joker,
+    skip,
+    theta,
+    cursor,
+    shift,
+    extra,
+    probs,
+    totals,
+    target=2,
+    available=False,
+    attempt=False,
+):
     intercept, slope, confirmed, rate = extra
     state = 0
     used = 0
     runs = 0
+    seen_third = False
     for _ in range(150):
+        before = used
         slot = -1
         u = np.random.random()
         if available and used:
@@ -111,6 +137,17 @@ def turn(base, joker, skip, theta, cursor, shift, extra, probs, totals, target=2
                         break
             slot = cursor
             cursor = (cursor + 1) % 9
+        # Audit before the current batter consumes a slot. No random draws here.
+        if totals.shape[1] > 3 and state & 4:
+            for i in range(3):
+                free = not (before & (1 << i))
+                for kind in range(2):
+                    if (kind == 0 and not seen_third) or (kind == 1 and state % 8 == 4):
+                        k = 3 + 3 * kind
+                        totals[9 + i, k] += 1
+                        totals[9 + i, k + 1] += free
+                        totals[9 + i, k + 2] += slot == 9 + i
+            seen_third = True
         j = max(0, min(260, round((shift + theta[slot] + 0.65) * 200)))
         r = slot // 3
         u = np.random.random()
@@ -125,7 +162,7 @@ def turn(base, joker, skip, theta, cursor, shift, extra, probs, totals, target=2
                 item = choose(intercept[r, j, outs], slope[r, j, outs], q, u)
             if outs >= probs.shape[1] - 3:
                 totals[slot, 0] += 1
-                totals[slot, 1] += confirmed[r, j, outs]
+                totals[slot, 1] += q if attempt else confirmed[r, j, outs]
                 totals[slot, 2] += confirmed[r, j, outs] * q
         else:
             item = np.searchsorted(base[r, j, state], u, side="right")
@@ -153,11 +190,13 @@ def games(
     target=2,
     available=False,
     choices=None,
+    audit=False,
+    attempt=False,
 ):
     """Keep simulated batting order, random draws, stopping and tie rules fixed."""
     np.random.seed(seed)
     scores = np.zeros((len(theta), 5))
-    slots = np.zeros((len(theta), 2, 12, 3))
+    slots = np.zeros((len(theta), 2, 12, 9 if audit else 3))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
         away_choices = joker if choices is None else choices[k, 1]
@@ -188,6 +227,7 @@ def games(
                             slots[k, 0],
                             target,
                             available,
+                            attempt,
                         )
                         v, j = turn(
                             base,
@@ -201,6 +241,7 @@ def games(
                             slots[k, 1],
                             target,
                             available,
+                            attempt,
                         )
                         margin += u - v
                         scores[k, 1] += u
@@ -220,6 +261,7 @@ def games(
                     slots[k, 0],
                     target,
                     available,
+                    attempt,
                 )
                 v, _ = turn(
                     base,
@@ -233,6 +275,7 @@ def games(
                     slots[k, 1],
                     target,
                     available,
+                    attempt,
                 )
                 gap = u - v
             if gap == 0:
