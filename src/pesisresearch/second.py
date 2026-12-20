@@ -38,6 +38,7 @@ def synchronized(
     pressure=None,
     skills=None,
     regulation_theta=None,
+    matchups=None,
 ):
     """Split only at fixture boundaries. Preserve the seed range used by matched.py."""
     year = seed - 42
@@ -70,6 +71,7 @@ def synchronized(
             pressure,
             None if skills is None else skills[ix],
             None if regulation_theta is None else regulation_theta[ix],
+            None if matchups is None else matchups[ix],
         )
 
     with ThreadPoolExecutor(max_workers=4) as executor:

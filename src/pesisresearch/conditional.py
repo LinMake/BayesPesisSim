@@ -115,6 +115,40 @@ def last_joker(row, used, u):
 
 
 @njit(cache=True)
+def next_owners(mask, dest, slot, owners, result):
+    """Keep identities only for unambiguous flow under no passing.
+
+    With no runs, either every participant survives or some disappear.
+    In the latter case only a newly occupied first is uniquely attributable.
+    """
+    result[:] = 12
+    if dest >= 24:
+        return result
+    participants = 1
+    occupied = 0
+    for i in range(3):
+        participants += (mask >> i) & 1
+        occupied += (dest >> i) & 1
+    if occupied == participants:
+        source = -1
+        for i in range(3):
+            if dest & (1 << i):
+                result[i] = slot if source == -1 else owners[source]
+                source += 1
+                while source < 3 and not mask & (1 << source):
+                    source += 1
+    elif dest & 1 and not mask & 1:
+        result[0] = slot
+    return result
+
+
+@njit(cache=True)
+def advance_accept(delta, mask, item):
+    success = item >= 25 or (item < 24 and (item & 7) > mask)
+    return np.exp(min(0.0, delta if success else -delta))
+
+
+@njit(cache=True)
 def turn(
     base,
     joker,
@@ -133,6 +167,7 @@ def turn(
     rotation=False,
     pressure=None,
     skill=None,
+    matchup=None,
 ):
     intercept, slope, confirmed, rate = extra
     state = 0
@@ -145,6 +180,8 @@ def turn(
     if resume:
         cursor = -cursor - 1
     seen_third = False
+    owners = np.full(3, 12, np.int64)
+    scratch = np.empty(3, np.int64)
     for appearance in range(150):
         jumped = 0
         before = used
@@ -237,7 +274,16 @@ def turn(
         if skill is not None and pressure is None:
             # Accept a full transition. A runner out can coexist with a
             # successful batter. Keep the existing HB3 first-base proposal.
-            while np.random.random() >= skill[slot, state, item]:
+            delta = 0.0
+            mask = state % 8
+            if matchup is not None and (mask == 1 or mask == 2 or mask == 4):
+                b = 0 if mask == 1 else (1 if mask == 2 else 2)
+                delta = matchup[b, slot, owners[b]]
+                totals[slot, 116 + 2 * b] += 1
+                totals[slot, 117 + 2 * b] += owners[b] < 12
+            while np.random.random() >= skill[slot, state, item] * advance_accept(
+                delta, mask, item
+            ):
                 u = np.random.random()
                 if state % 8 == 1 and probs[slot, state // 8] >= 0:
                     item = choose(
@@ -342,6 +388,9 @@ def turn(
             if state % 8 == 4:
                 totals[slot, 64] += confirmed[r, j, outs]
                 totals[slot, 65] += confirmed[r, j, outs] * q
+        if matchup is not None:
+            next_owners(state % 8, item, slot, owners, scratch)
+            owners, scratch = scratch, owners
         state = item % 25
         prior = runs
         runs += item // 25
@@ -392,6 +441,7 @@ def games(
     pressure=None,
     skills=None,
     regulation_theta=None,
+    matchups=None,
 ):
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation."""
     np.random.seed(seed)
@@ -405,6 +455,10 @@ def games(
         width = 132
     if pressure is not None and pressure.shape[1] >= 15560:
         width = 140
+    if matchups is not None:
+        if pressure is not None or audit != 2 or skills is None:
+            raise ValueError("Matchups require the audited Reach branch")
+        width = 122
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
@@ -461,6 +515,7 @@ def games(
                                 rule >= 3,
                                 pressure,
                                 None if skills is None else skills[k, side],
+                                None if matchups is None else matchups[k, side],
                             )
                             if side:
                                 j = cursor
