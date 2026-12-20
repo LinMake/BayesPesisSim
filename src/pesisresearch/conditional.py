@@ -106,6 +106,7 @@ def turn(
     target=2,
     available=False,
     attempt=False,
+    inning=4,
 ):
     intercept, slope, confirmed, rate = extra
     state = 0
@@ -166,9 +167,24 @@ def turn(
                 totals[slot, 2] += confirmed[r, j, outs] * q
         else:
             item = np.searchsorted(base[r, j, state], u, side="right")
+        # Optional regulation counters. No extra random draws.
+        if totals.shape[1] > 9 and inning < 4:
+            totals[slot, 9 + state] += 1
+            totals[slot, 33 + state] += item // 25
+            totals[slot, 57 + inning] += 1
+            dest = item % 25
+            for b in range(3):
+                if dest != 24 and dest & (1 << b) and not state & (1 << b):
+                    totals[slot, 61 + b] += 1
+            if state % 8 == 4:
+                totals[slot, 64] += confirmed[r, j, outs]
+                totals[slot, 65] += confirmed[r, j, outs] * q
         state = item % 25
         runs += item // 25
         if state == 24:
+            if totals.shape[1] > 9 and inning < 4:
+                totals[inning, 66 + min(6, runs)] += 1
+                totals[inning, 73] += runs
             return runs, cursor
     raise ValueError("Unfinished half")
 
@@ -196,7 +212,7 @@ def games(
     """Keep simulated batting order, random draws, stopping and tie rules fixed."""
     np.random.seed(seed)
     scores = np.zeros((len(theta), 5))
-    slots = np.zeros((len(theta), 2, 12, 9 if audit else 3))
+    slots = np.zeros((len(theta), 2, 12, 114 if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
         away_choices = joker if choices is None else choices[k, 1]
@@ -209,9 +225,11 @@ def games(
             h = effects[k, 0, 0] * x
             a = effects[k, 1, 0] * x + effects[k, 1, 1] * np.random.randn()
             gap = 0
+            home_runs = away_runs = 0
             if mode[k] != 2:
                 for period in range(2):
                     margin = 0
+                    ph = pa = 0
                     i = 0
                     j = 0
                     for inning in range(4):
@@ -228,6 +246,7 @@ def games(
                             target,
                             available,
                             attempt,
+                            inning,
                         )
                         v, j = turn(
                             base,
@@ -242,11 +261,22 @@ def games(
                             target,
                             available,
                             attempt,
+                            inning,
                         )
+                        ph += u
+                        pa += v
                         margin += u - v
                         scores[k, 1] += u
                         scores[k, 2] += v
+                    if audit == 2:
+                        slots[k, 0, period, 74 + min(12, ph)] += 1
+                        slots[k, 1, period, 74 + min(12, pa)] += 1
+                        slots[k, 0, period, 87 + int(margin > 0) - int(margin < 0) + 1] += 1
+                        home_runs += ph
+                        away_runs += pa
                     gap += int(margin > 0) - int(margin < 0)
+                if audit == 2:
+                    slots[k, 0, 0, 90 + min(23, home_runs + away_runs)] += 1
             if gap == 0 and mode[k] != 1:
                 scores[k, 3] += 1
                 u, _ = turn(
