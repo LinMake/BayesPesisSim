@@ -131,6 +131,7 @@ def turn(
     inning=4,
     need=-1,
     rotation=False,
+    pressure=None,
 ):
     intercept, slope, confirmed, rate = extra
     state = 0
@@ -138,7 +139,7 @@ def turn(
     runs = 0
     remaining = 9
     seen_third = False
-    for _ in range(150):
+    for appearance in range(150):
         before = used
         slot = -1
         u = np.random.random()
@@ -160,13 +161,23 @@ def turn(
             slot = 9 + last_joker(row, used, np.random.random())
             used |= 1 << (slot - 9)
         if slot < 0:
-            if state % 8 == 0:
+            if state % 8 == 0 and not (
+                pressure is not None and inning < 4 and pressure[0, 0] > 0 and appearance == 0
+            ):
                 u = np.random.random()
                 for idx in range(9):
                     if u < skip[state // 8, cursor, idx]:
                         if rotation:
                             idx = min(idx, remaining - 1)
-                            remaining -= idx
+                            # Sensitivity: keep the actual opening choice, but
+                            # anchor the nine slots to the first regular drawn.
+                            if not (
+                                pressure is not None
+                                and pressure[0, 1] > 0
+                                and inning > 0
+                                and appearance == 0
+                            ):
+                                remaining -= idx
                         cursor = (cursor + idx) % 9
                         break
             remaining -= 1
@@ -201,6 +212,31 @@ def turn(
                 totals[slot, 2] += confirmed[r, j, outs] * q
         else:
             item = np.searchsorted(base[r, j, state], u, side="right")
+        if pressure is not None and inning < 4:
+            # Include the current batter. Skips have already consumed slots.
+            left = remaining + 4 - (used & 1) - ((used >> 1) & 1) - ((used >> 2) & 1)
+            # Rejection sampling retains the full joint destination draw,
+            # including the HB3 override when the first base alone is occupied.
+            if pressure[left, 4] > 0:
+                while True:
+                    category = 2 * int(item % 25 // 8 > state // 8) + int(item >= 25)
+                    if np.random.random() < pressure[left, category]:
+                        break
+                    u = np.random.random()
+                    if state % 8 == 1 and probs[slot, state // 8] >= 0:
+                        item = choose(
+                            intercept[r, j, state // 8],
+                            slope[r, j, state // 8],
+                            probs[slot, state // 8],
+                            u,
+                        )
+                    else:
+                        item = np.searchsorted(base[r, j, state], u, side="right")
+            if totals.shape[1] >= 120:
+                totals[left - 1, 116] += 1
+                totals[left - 1, 117] += item % 25 // 8 > state // 8
+                totals[left - 1, 118] += item >= 25
+                totals[left - 1, 119] += item % 25 == 24
         # Optional regulation counters. No extra random draws.
         if totals.shape[1] > 9 and inning < 4:
             totals[slot, 9 + state] += 1
@@ -260,11 +296,13 @@ def games(
     attempt=False,
     rule=0,
     playoffs=None,
+    pressure=None,
 ):
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation."""
     np.random.seed(seed)
     scores = np.zeros((len(theta), 5))
-    slots = np.zeros((len(theta), 2, 12, 116 if audit == 2 else (9 if audit else 3)))
+    width = 120 if pressure is not None else 116
+    slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
         away_choices = joker if choices is None else choices[k, 1]
@@ -316,6 +354,7 @@ def games(
                                 inning,
                                 need,
                                 rule >= 3,
+                                pressure,
                             )
                             if side:
                                 j = cursor
