@@ -13,6 +13,18 @@ from bayespesissim.simulation.batting_roles import kernels
 
 
 class AdvanceTests(unittest.TestCase):
+    def test_available_jokers(self):
+        from pesisresearch.conditional import available_choice
+
+        cdf = np.array([0.2, 0.5, 0.6])
+        # With joker 0 unavailable, masses are 0, .3, .1, .4 divided by .8.
+        values = [available_choice(cdf, 1, (i + 0.5) / 800) for i in range(800)]
+        self.assertEqual([values.count(i) for i in [0, 1, 2, -1]], [0, 300, 100, 400])
+        for used in range(8):
+            for u in [0.0, 0.1, 0.5, 0.9999]:
+                slot = available_choice(cdf, used, u)
+                self.assertTrue(slot < 0 or not used & (1 << slot))
+
     def test_credit_matches_starting_runner(self):
         for base in [1, 2, 3]:
             row = [0] * len(tag_history.FIELDS)

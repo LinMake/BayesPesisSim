@@ -16,7 +16,20 @@ from .conditional import games
 
 
 def synchronized(
-    trials, seed, base, joker, skip, theta, factor, mode, shoot, extra, weights, target=2, offset=0
+    trials,
+    seed,
+    base,
+    joker,
+    skip,
+    theta,
+    factor,
+    mode,
+    shoot,
+    extra,
+    weights,
+    target=2,
+    offset=0,
+    available=False,
 ):
     """Split only at fixture boundaries. Preserve the seed range used by matched.py."""
     year = seed - 42
@@ -40,6 +53,7 @@ def synchronized(
             weights[ix],
             True,
             target,
+            available,
         )
 
     with ThreadPoolExecutor(max_workers=4) as executor:

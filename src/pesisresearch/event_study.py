@@ -91,7 +91,9 @@ def simulations(year, fixtures, trials, seed, inputs, extra, weights):
     return outcome, result["slots"], result["q"]
 
 
-def run(methods, trials, seed, label="E", forecast=template, first=2021, target_base=1):
+def run(
+    methods, trials, seed, label="E", forecast=template, first=2021, target_base=1, policy=None
+):
     out = Snapshot(label)
     cfg = out.config["research"]
     cfg.update(
@@ -122,6 +124,8 @@ def run(methods, trials, seed, label="E", forecast=template, first=2021, target_
     if list(weights) != list(methods):
         raise ValueError("Unexpected model list")
     for name, w in weights.items():
+        if policy is not None and np.all(w == -1):
+            continue  # Policy-only contrasts retain the frozen conditional CDF.
         if name != cfg["reference"] and not np.all((w >= 0) & (w <= 1)):
             raise ValueError(f"Invalid rates for {name}")
     events = []
@@ -158,7 +162,12 @@ def run(methods, trials, seed, label="E", forecast=template, first=2021, target_
             if target_base > 1:
                 w = np.concatenate([first_rates[idx].reshape(w.shape), w], axis=-1)
             # Equal weighting can win the population screen and duplicate context.
-            if previous is None or not np.array_equal(previous, w):
+            if policy is not None:
+                with patch("pesisresearch.event_study.conditional_games", policy(name)):
+                    result, slots, rates = simulations(
+                        year, fixtures, trials, seed + int(year), inputs, extra, w
+                    )
+            elif previous is None or not np.array_equal(previous, w):
                 result, slots, rates = simulations(
                     year, fixtures, trials, seed + int(year), inputs, extra, w
                 )

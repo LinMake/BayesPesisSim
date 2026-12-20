@@ -103,3 +103,4 @@ python -m pesisresearch.advance_report Third
 python -m pesisresearch.second --base 2 --repeat Context
 python -m pesisresearch.advance_diagnostics
 ```
+See [joker availability](studies/joker-availability.md) for the next isolated check and reproduction commands.

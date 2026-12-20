@@ -66,7 +66,23 @@ def choose(intercept, slope, q, u):
 
 
 @njit(cache=True)
-def turn(base, joker, skip, theta, cursor, shift, extra, probs, totals, target=2):
+def available_choice(cdf, used, u):
+    """Keep regular mass and remove already-used joker mass before drawing."""
+    total = 1.0 - cdf[2]
+    for i in range(3):
+        if not used & (1 << i):
+            total += cdf[i] - (cdf[i - 1] if i else 0.0)
+    remaining = u * total
+    for i in range(3):
+        if not used & (1 << i):
+            remaining -= cdf[i] - (cdf[i - 1] if i else 0.0)
+            if remaining < 0:
+                return i
+    return -1
+
+
+@njit(cache=True)
+def turn(base, joker, skip, theta, cursor, shift, extra, probs, totals, target=2, available=False):
     intercept, slope, confirmed, rate = extra
     state = 0
     used = 0
@@ -74,12 +90,18 @@ def turn(base, joker, skip, theta, cursor, shift, extra, probs, totals, target=2
     for _ in range(150):
         slot = -1
         u = np.random.random()
-        for idx in range(3):
-            if u < joker[state, cursor, idx]:
-                if not (used & (1 << idx)):
-                    slot = 9 + idx
-                    used |= 1 << idx
-                break
+        if available and used:
+            idx = available_choice(joker[state, cursor], used, u)
+            if idx >= 0:
+                slot = 9 + idx
+                used |= 1 << idx
+        else:
+            for idx in range(3):
+                if u < joker[state, cursor, idx]:
+                    if not (used & (1 << idx)):
+                        slot = 9 + idx
+                        used |= 1 << idx
+                    break
         if slot < 0:
             if state % 8 == 0:
                 u = np.random.random()
@@ -129,6 +151,7 @@ def games(
     probs,
     paired=False,
     target=2,
+    available=False,
 ):
     """Keep simulated batting order, random draws, stopping and tie rules fixed."""
     np.random.seed(seed)
@@ -161,6 +184,7 @@ def games(
                             probs[k, 0],
                             slots[k, 0],
                             target,
+                            available,
                         )
                         v, j = turn(
                             base,
@@ -173,6 +197,7 @@ def games(
                             probs[k, 1],
                             slots[k, 1],
                             target,
+                            available,
                         )
                         margin += u - v
                         scores[k, 1] += u
@@ -181,10 +206,30 @@ def games(
             if gap == 0 and mode[k] != 1:
                 scores[k, 3] += 1
                 u, _ = turn(
-                    base, joker, skip, theta[k, 0], 0, h, extra, probs[k, 0], slots[k, 0], target
+                    base,
+                    joker,
+                    skip,
+                    theta[k, 0],
+                    0,
+                    h,
+                    extra,
+                    probs[k, 0],
+                    slots[k, 0],
+                    target,
+                    available,
                 )
                 v, _ = turn(
-                    base, joker, skip, theta[k, 1], 0, a, extra, probs[k, 1], slots[k, 1], target
+                    base,
+                    joker,
+                    skip,
+                    theta[k, 1],
+                    0,
+                    a,
+                    extra,
+                    probs[k, 1],
+                    slots[k, 1],
+                    target,
+                    available,
                 )
                 gap = u - v
             if gap == 0:
