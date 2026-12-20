@@ -1,4 +1,4 @@
-"""Second-to-third experiment with the first-base HB3 forecast held fixed."""
+"""Isolate a lone runner on second or third with the first-base HB3 forecast fixed."""
 from argparse import ArgumentParser
 from unittest.mock import patch
 from functools import partial
@@ -16,13 +16,13 @@ from .conditional import games
 
 
 def synchronized(
-    trials, seed, base, joker, skip, theta, factor, mode, shoot, extra, weights, target=2
+    trials, seed, base, joker, skip, theta, factor, mode, shoot, extra, weights, target=2, offset=0
 ):
     """Split only at fixture boundaries. Preserve the seed range used by matched.py."""
     year = seed - 42
     if not 2023 <= year <= 2026 or trials * len(theta) > 10_000_000:
         raise ValueError("Check seed ranges")
-    first = 100_000_000 + (year - 2023) * 10_000_000
+    first = 100_000_000 + offset + (year - 2023) * 10_000_000
 
     def chunk(start):
         ix = slice(start, start + 10)
@@ -125,16 +125,26 @@ if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("--trials", type=int, default=10000)
     parser.add_argument("--base", type=int, choices=[2, 3], default=2)
+    parser.add_argument("--repeat", choices=STAGES[1:])
     args = parser.parse_args()
     label = "Second" if args.base == 2 else "Third"
     with patch.object(
-        event_study, "conditional_games", partial(synchronized, target=1 << (args.base - 1))
+        event_study,
+        "conditional_games",
+        partial(
+            synchronized, target=1 << (args.base - 1), offset=100_000_000 if args.repeat else 0
+        ),
     ):
         event_study.run(
-            STAGES,
+            ["HB3", args.repeat] if args.repeat else STAGES,
             args.trials,
             42,
-            label + ("Run" if args.trials == 10000 else "Smoke"),
+            label
+            + (
+                "Repeat" + args.repeat
+                if args.repeat
+                else ("Run" if args.trials == 10000 else "Smoke")
+            ),
             forecast,
             2005,
             target_base=args.base,

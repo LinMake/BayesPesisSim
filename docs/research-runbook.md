@@ -92,3 +92,14 @@ Read [the design](studies/advancement-design.md), [history replication](studies/
 After script 14 run `python -m pesisresearch.increments` for direct comparisons. See [batter shrinkage](studies/B.md) and [batter memory](studies/BT.md).
 See [hierarchical advancement results](studies/HB.md) and [reproduction commands](studies/HB-method.md) after the Beta screens.
 Follow with [simulation precision](studies/MC.md) and [out-specific skills directly on HB3](studies/OS.md).
+
+## Separate advances from second and third
+
+Follow the [audit and simulation commands](studies/advance-audit.md), then run the checks below. [Second-to-third results](studies/Second.md) and [scoring results](studies/Third.md) use the same matched HB3 controls. Annual controls must reproduce the archived Matched study byte for byte. Aggregate CSVs are in the resulting research snapshots. A repeat uses a separate seed range and does not add new fixtures.
+
+```powershell
+python -m pesisresearch.advance_report Second
+python -m pesisresearch.advance_report Third
+python -m pesisresearch.second --base 2 --repeat Context
+python -m pesisresearch.advance_diagnostics
+```
