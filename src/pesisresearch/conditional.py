@@ -234,7 +234,7 @@ def turn(
                 totals[slot, 2] += confirmed[r, j, outs] * q
         else:
             item = np.searchsorted(base[r, j, state], u, side="right")
-        if skill is not None:
+        if skill is not None and pressure is None:
             # Accept a full transition. A runner out can coexist with a
             # successful batter. Keep the existing HB3 first-base proposal.
             while np.random.random() >= skill[slot, state, item]:
@@ -269,6 +269,9 @@ def turn(
                             accept *= pressure[left, 317 + 125 * state + item]
                         if opening and regular < 3 and slot < 9:
                             accept *= pressure[regular, 9317 + 125 * state + item]
+                    # In combined models both factors apply on every retry.
+                    if skill is not None:
+                        accept *= skill[slot, state, item]
                     if np.random.random() < accept:
                         break
                     u = np.random.random()
@@ -388,6 +391,7 @@ def games(
     playoffs=None,
     pressure=None,
     skills=None,
+    regulation_theta=None,
 ):
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation."""
     np.random.seed(seed)
@@ -441,7 +445,9 @@ def games(
                                 base,
                                 away_choices if side else home_choices,
                                 skip,
-                                theta[k, side],
+                                theta[k, side]
+                                if regulation_theta is None
+                                else regulation_theta[k, side],
                                 j if side else i,
                                 a if side else h,
                                 extra,

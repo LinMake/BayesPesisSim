@@ -133,3 +133,5 @@ Continue with [multiple outs, wounds and out accumulation](studies/removal-metho
 Next run the [early batting experiments](studies/early-method.md) and compare [first outs, batter wounds and tactical skips](studies/early.md).
 
 For the Player branch, run the [hierarchical batter experiments](studies/hitter-method.md) and compare [individual, match and bankroll results](studies/hitter.md).
+
+Then isolate [the original batter term and Reach](studies/reach-weight-method.md) and review [replacement, partial weights and Runner results](studies/reach-weight.md).

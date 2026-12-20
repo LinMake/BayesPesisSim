@@ -85,7 +85,7 @@ def design(a, z, precision):
     return matrices
 
 
-def fit(a, z, precision, half, interval=14, players_out=None, match_weights=None):
+def fit(a, z, precision, half, interval=14, players_out=None, match_weights=None, batter_out=None):
     """Update the discounted precision matrix before each forecast block. No games in the block enter the fit."""
     fixtures_by_id = matches()
     history_design, forecast_design = design(a, z, precision)
@@ -96,6 +96,18 @@ def fit(a, z, precision, half, interval=14, players_out=None, match_weights=None
         shape=(len(z) // 12, len(z)),
     )
     individual = forecast_design
+    if batter_out is not None:
+        # Match the column order in design. Extract one posterior component
+        # without refitting or dropping any of the contextual covariates.
+        start = 0
+        for key in precision:
+            size = pd.concat([a[key], z[key]]).nunique()
+            if key == "batter":
+                batter_cols = slice(start, start + size)
+                break
+            start += size
+        else:
+            raise ValueError("No batter term in this fit")
     forecast_design = L @ forecast_design
     dimension = history_design.shape[1]
     info = np.zeros((dimension, dimension))
@@ -130,6 +142,11 @@ def fit(a, z, precision, half, interval=14, players_out=None, match_weights=None
         factor = cho_factor(prior + info, check_finite=False)
         params = cho_solve(factor, score, check_finite=False)
         mean_effect = test @ params
+        if batter_out is not None:
+            selected = (forecast_rows[:, None] * 12 + np.arange(12)).ravel()
+            batter = individual[selected, :][:, batter_cols] @ params[batter_cols]
+            for ind, values in zip(forecast_rows, (batter / z.w.values[selected]).reshape(-1, 12)):
+                batter_out.append([ids[ind], labels.side.iloc[ind], *values])
         if players_out is not None:
             selected = (forecast_rows[:, None] * 12 + np.arange(12)).ravel()
             single = (individual[selected] @ params) / z.w.values[selected]
