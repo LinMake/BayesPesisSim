@@ -330,6 +330,103 @@ class HalfTests(unittest.TestCase):
             np.testing.assert_array_equal(t1[:, :116], t0[:, :116])
 
 
+class KunnariTests(unittest.TestCase):
+    """A kunnari scores the batter, who stays on third ([0, 0, 4], one run on the item)."""
+
+    LOOKUP = {
+        (0, 29): entry([0, 0, 4]),
+        (3, 62): entry([0, 0, 4]),
+        (1, 54): entry([0, 0, 4]),
+        (4, 24): entry([0, 0, 0]),
+    }
+    owners = OwnerTests.owners
+
+    def test_batter_owns_third(self):
+        for state, item, before in [(0, 29, [12, 12, 12]), (3, 62, [2, 5, 12])]:
+            self.assertEqual(self.owners(self.LOOKUP, state, item, before), (True, [12, 12, 6]))
+
+    def test_runner_scores_alongside(self):
+        self.assertEqual(self.owners(self.LOOKUP, 1, 54, [3, 12, 12]), (True, [12, 12, 6]))
+
+    def test_terminal_clear(self):
+        self.assertEqual(self.owners(self.LOOKUP, 4, 24, [12, 12, 6]), (True, [12] * 3))
+        self.assertEqual(self.owners({}, 4, 24, [12, 12, 6]), (False, [12] * 3))
+
+    def test_missing_keys_fall_back(self):
+        cases = [(0, 29, [12, 12, 12]), (3, 62, [2, 5, 12]), (1, 54, [3, 12, 12])]
+        for state, item, before in cases:
+            expected = next_owners(state % 8, item, 6, np.array(before), np.empty(3, np.int64))
+            self.assertEqual(expected.tolist(), [12] * 3)
+            self.assertEqual(self.owners({}, state, item, before), (False, [12] * 3))
+
+
+class KunnariHalfTests(unittest.TestCase):
+    # Each case: deterministic moves up to a kunnari by `hitter`, then the next batter
+    # faces the hitter on third. That state either ends the half (no run) or, with
+    # probability 1/2, scores the runner from third (one run, two outs) before 16 -> 24.
+    CASES = [
+        # Slot 0 hits a kunnari from empty bases; slot 1 bats next.
+        ({0: 29}, {4: (24, 41)}, {(0, 29): entry([0, 0, 4])}, 0, 1, 1),
+        # Slots 0-1 load first and second; slot 2's kunnari brings home one runner
+        # (the other is out) plus its own run; slot 3 bats with slot 2 on third.
+        (
+            {0: 1, 1: 3, 3: 62},
+            {12: (24, 41)},
+            {(0, 1): entry([4, 0, 0]), (1, 3): entry([4, 1, 0]), (3, 62): entry([0, 0, 4])},
+            2,
+            3,
+            2,
+        ),
+        # Slot 0 on first scores alongside slot 1's kunnari; slot 2 bats next.
+        (
+            {0: 1, 1: 54},
+            {4: (24, 41)},
+            {(0, 1): entry([4, 0, 0]), (1, 54): entry([0, 0, 4])},
+            1,
+            2,
+            2,
+        ),
+    ]
+
+    def test_next_appearance_sees_hitter_on_third(self):
+        for moves, split, lookup, hitter, batter, kunnari_runs in self.CASES:
+            base = deterministic({**moves, 16: 24}, split)
+            # Terminal clears end the half from the hitter-on-third state or after the run.
+            (after,) = split
+            clear = entry([0, 0, 0])
+            tracking = compile_lookup({**lookup, (after, 24): clear, (16, 24): clear})
+            zero = np.zeros((3, 12, 13))
+            # The next batter almost never brings the hitter home. Unknown owners are neutral.
+            matchup = zero.copy()
+            matchup[2, batter, hitter] = -50.0
+            free = 0
+            for seed in range(40):
+                stream = key(seed, 0)
+                r, t = half(base, matchup, tracking, stream, seed)
+                # The kunnari's runs come from the accepted item alone and the
+                # identity update adds none; the hitter is never brought home.
+                self.assertEqual(r, kunnari_runs)
+                np.testing.assert_array_equal(t[hitter, 128:131], [1, 1, 0])
+                self.assertEqual(t[batter, 120:122].tolist(), [1, 1])
+                self.assertEqual(t[:, 132].sum(), 0)
+                self.assertEqual(t[:, 131].sum(), len(lookup) + 1)
+                # Identical draws with zero effects, with and without tracking.
+                r1, t1 = half(base, zero, tracking, stream, seed)
+                r0, t0 = half(base, zero, None, 0, seed)
+                self.assertEqual(r1, r0)
+                self.assertIn(r0, (kunnari_runs, kunnari_runs + 1))
+                np.testing.assert_array_equal(t1[:, :116], t0[:, :116])
+                self.assertEqual(t1[batter, 120:122].tolist(), [1, 1])
+                self.assertEqual(t0[batter, 120:122].tolist(), [1, 0])
+                # Without tracking the scoring item clears identities, so the
+                # same matchup is neutral and the runner can score.
+                r2, t2 = half(base, matchup, None, 0, seed)
+                self.assertEqual(r2, r0)
+                self.assertEqual(t2[batter, 120:122].tolist(), [1, 0])
+                free += r0 - kunnari_runs
+            self.assertTrue(0 < free < 40)
+
+
 def digest(scores, trials):
     counts = np.rint(scores * trials).astype(np.int64)
     np.testing.assert_allclose(counts, scores * trials, atol=1e-6)
