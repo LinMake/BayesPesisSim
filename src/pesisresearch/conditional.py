@@ -142,6 +142,61 @@ def next_owners(mask, dest, slot, owners, result):
     return result
 
 
+GOLDEN = np.uint64(0x9E3779B97F4A7C15)
+
+
+@njit(cache=True)
+def splitmix(z):
+    """SplitMix64 finalizer. Unsigned products wrap modulo 2**64."""
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return z ^ (z >> np.uint64(31))
+
+
+@njit(cache=True)
+def identity_key(fixture, half):
+    """Stream for one regulation half. Never touches the engine generator."""
+    return splitmix(splitmix(np.uint64(fixture) + GOLDEN) + np.uint64(half + 1) * GOLDEN)
+
+
+@njit(cache=True)
+def identity_uniform(key, counter):
+    """Counter-based uniform on [0, 1) with 53 random bits."""
+    z = splitmix(np.uint64(key) + np.uint64(counter + 1) * GOLDEN)
+    return (z >> np.uint64(11)) * (1.0 / 9007199254740992.0)
+
+
+@njit(cache=True)
+def track_owners(index, sources, cdf, state, item, slot, owners, result, key, counter):
+    """Sample one joint assignment for an accepted (state, item), else use next_owners.
+
+    Sources 1-3 inherit the previous owner of that base and 4 the batting slot. An
+    unknown owner (12) stays unknown. Returns whether the lookup held the key.
+    """
+    start = index[state, item, 0]
+    count = index[state, item, 1]
+    if count == 0:
+        next_owners(state % 8, item, slot, owners, result)
+        return False
+    u = identity_uniform(key, counter)
+    row = start + count - 1
+    for i in range(start, start + count - 1):
+        if u < cdf[i]:
+            row = i
+            break
+    result[:] = 12
+    dest = item % 25
+    if dest < 24:
+        for b in range(3):
+            code = sources[row, b]
+            if dest & (1 << b):
+                if 1 <= code <= 3:
+                    result[b] = owners[code - 1]
+                elif code == 4:
+                    result[b] = slot
+    return True
+
+
 @njit(cache=True)
 def advance_accept(delta, mask, item):
     success = item >= 25 or (item < 24 and (item & 7) > mask)
@@ -168,6 +223,8 @@ def turn(
     pressure=None,
     skill=None,
     matchup=None,
+    tracking=None,
+    key=0,
 ):
     intercept, slope, confirmed, rate = extra
     state = 0
@@ -389,7 +446,29 @@ def turn(
                 totals[slot, 64] += confirmed[r, j, outs]
                 totals[slot, 65] += confirmed[r, j, outs] * q
         if matchup is not None:
-            next_owners(state % 8, item, slot, owners, scratch)
+            if tracking is not None:
+                # Opt-in. Identity draws use their own stream, not np.random.
+                sampled = track_owners(
+                    tracking[0],
+                    tracking[1],
+                    tracking[2],
+                    state,
+                    item,
+                    slot,
+                    owners,
+                    scratch,
+                    key,
+                    appearance,
+                )
+                after = item % 25
+                for b in range(3):
+                    if after < 24 and after & (1 << b):
+                        totals[slot, 122 + 3 * b] += 1
+                        totals[slot, 123 + 3 * b] += scratch[b] < 12
+                        totals[slot, 124 + 3 * b] += not sampled
+                totals[slot, 131 + int(not sampled)] += 1
+            else:
+                next_owners(state % 8, item, slot, owners, scratch)
             owners, scratch = scratch, owners
         state = item % 25
         prior = runs
@@ -442,8 +521,12 @@ def games(
     skills=None,
     regulation_theta=None,
     matchups=None,
+    tracking=None,
 ):
-    """Rule 0 archives the original path. Higher levels add order, fourth and rotation."""
+    """Rule 0 archives the original path. Higher levels add order, fourth and rotation.
+
+    Optional tracking is a compiled lookup (index, sources, cdf) and requires matchups.
+    """
     np.random.seed(seed)
     scores = np.zeros((len(theta), 5))
     width = (
@@ -459,6 +542,10 @@ def games(
         if pressure is not None or audit != 2 or skills is None:
             raise ValueError("Matchups require the audited Reach branch")
         width = 122
+    if tracking is not None:
+        if matchups is None:
+            raise ValueError("Runner tracking requires matchups")
+        width = 133
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
@@ -495,6 +582,12 @@ def games(
                                 )
                                 if need == 0:
                                     break
+                            key = np.uint64(0)
+                            if tracking is not None:
+                                # Chunk invariant: equals the paired replication seed.
+                                key = identity_key(
+                                    seed + k * trials + rep, 8 * period + 2 * inning + half
+                                )
                             runs, cursor = turn(
                                 base,
                                 away_choices if side else home_choices,
@@ -516,6 +609,8 @@ def games(
                                 pressure,
                                 None if skills is None else skills[k, side],
                                 None if matchups is None else matchups[k, side],
+                                tracking,
+                                key,
                             )
                             if side:
                                 j = cursor
