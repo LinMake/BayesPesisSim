@@ -44,7 +44,8 @@ batter_conflict (several batters or a different state batter), duplicate_id, mis
 snapshot changed without actors), conflicting_actors (non-numeric actors or an actor who was
 neither a pre-play runner nor the batter), mask_mismatch, outs_mismatch, runs_mismatch,
 destination_mismatch, censored (`usable` false), unknown_runner (substitution or unlinked ID),
-backward, passing, runs_exceed_departures. Invalid rows carry -1 in all three sources. `absent` is
+backward, passing, runs_exceed_departures, outs_exceed_departures (runs plus added outs
+exceed the participants who left the bases). Invalid rows carry -1 in all three sources. `absent` is
 missing for terminal and unlinked rows.
 
 ### Private-data command

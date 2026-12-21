@@ -29,6 +29,7 @@ REASONS = [
     "backward",
     "passing",
     "runs_exceed_departures",
+    "outs_exceed_departures",
 ]
 COLUMNS = KEYS + ["year", "s", "t", "runs", "item", "src1", "src2", "src3", "valid", "reason"]
 
@@ -150,6 +151,9 @@ def build_rows(states, plays):
         "backward": ~terminal & ((src >= 1) & (src <= 3) & (src > np.arange(1, 4))).any(1),
         "passing": ~terminal & passing,
         "runs_exceed_departures": ~terminal & (z.runs.to_numpy() > departed),
+        # Each run or added out needs its own departed participant. Wounds can leave
+        # without an out, so this is an upper bound only.
+        "outs_exceed_departures": ~terminal & (z.runs.to_numpy() + t // 8 - s // 8 > departed),
     }
     reason = np.full(len(z), "ok", object)
     for name in reversed(REASONS):

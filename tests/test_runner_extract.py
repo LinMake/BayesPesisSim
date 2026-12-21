@@ -165,6 +165,12 @@ class ExtractTests(unittest.TestCase):
         self.check("runs_mismatch", 0, 1, 1, [((_, _, _), (200, _, _), "200", 0, 0)])
         self.check("outs_mismatch", 0, 9, 0, [((_, _, _), (200, _, _), "200", 0, 0)])
         self.check("runs_exceed_departures", 0, 1, 2, [((_, _, _), (200, _, _), "200", 2, 0)])
+        # Empty bases: the batter reaches first, so nobody is left to make the out.
+        self.check("outs_exceed_departures", 0, 9, 0, [((_, _, _), (200, _, _), "200", 0, 1)])
+        # A runner who leaves can account for the out while the batter reaches first.
+        legal = Raw()
+        legal.add(9, 1, 9, 0, [((101, _, _), (200, _, _), "101,200", 0, 1)])
+        assert build_rows(*legal.frames()).valid.iloc[0]
         self.check("censored", 1, 24, 2, [((101, _, _), (_, _, _), "101,200", 2, 0)], usable=False)
         self.check("batter_conflict", 0, 1, 0, [((_, _, _), (200, _, _), "200", 0, 0)], batter=201)
 
