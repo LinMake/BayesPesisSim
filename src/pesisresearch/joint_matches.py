@@ -83,6 +83,9 @@ class JointMatches(RunnerTracking):
     def simulation_inputs(self, year, args):
         return args
 
+    def rule_options(self, name):
+        return {}
+
     def record_slots(self, year, name, slots):
         self.coverage.extend(coverage(slots, year, name))
 
@@ -159,7 +162,8 @@ class JointMatches(RunnerTracking):
                 audit=2,
                 skills=self.skills,
                 matchups=effects,
-                tracking=self.lookup(year)
+                tracking=self.lookup(year),
+                **self.rule_options(name),
             )
             np.testing.assert_allclose(slots[:, :, :, 33:57].sum((2, 3)), scores[:, 1:3])
             self.record_slots(year, name, slots)

@@ -627,6 +627,7 @@ def games(
     regulation_theta=None,
     matchups=None,
     tracking=None,
+    skip_decided=False,
 ):
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation.
 
@@ -682,7 +683,7 @@ def games(
                         for half in range(2):
                             side = 1 - half if away_first else half
                             need = -1
-                            if rule >= 2 and inning == 3 and half == 1:
+                            if (skip_decided or rule >= 2) and inning == 3 and half == 1:
                                 deficit = ph - pa if side else pa - ph
                                 need = chase_target(
                                     deficit,
@@ -691,6 +692,10 @@ def games(
                                 )
                                 if need == 0:
                                     break
+                                if rule < 2:
+                                    # Diagnostic arm: omit an unnecessary reply
+                                    # but allow every started reply to finish.
+                                    need = -1
                             key = np.uint64(0)
                             if tracking is not None:
                                 # Chunk invariant: equals the paired replication seed.
