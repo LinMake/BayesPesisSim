@@ -9,16 +9,16 @@ from .metrics import paired, binary
 from .runner_seeds import SEEDS
 
 
-def repeats(out, read, save, prices, grid):
+def repeats(out, read, save, prices, grid, study="FirstHolds", challenger="HoldBatter"):
     """Use archived paired streams; average forecasts before any pooled settlement."""
-    models = MODELS[:3]
+    models = ["TrackRun2", "Runner1", challenger]
     fields = ["game_id", "year", "day", "result"]
     markets = ["game_id", "day", "result", "odds_home", "odds_away"]
     frames, scores, pairs, policies = [], [], [], []
     prices = prices.sort_values(["day", "game_id"]).set_index("game_id")
     for seed in SEEDS:
         controls = completed(ROOT, f"RunnerSeedSim{seed}")
-        candidate = completed(ROOT, f"FirstHoldsSim{seed}")
+        candidate = completed(ROOT, f"{study}Sim{seed}")
         for folder in (controls, candidate):
             cfg = json.loads(out.source(folder / "manifest.json").read_text(encoding="utf-8"))
             if cfg["config"]["research"]["match_offset"] != 40_000_000 * seed:
@@ -31,7 +31,7 @@ def repeats(out, read, save, prices, grid):
         pd.testing.assert_frame_equal(a[fields], b[fields])
         if frames:
             pd.testing.assert_frame_equal(a[fields], frames[0][fields])
-        a["HoldBatter"] = b.HoldBatter
+        a[challenger] = b[challenger]
         if len(a) != 900 or a.game_id.duplicated().any() or a[models].isna().any().any():
             raise ValueError("Invalid replication data")
         frames.append(a)
@@ -44,7 +44,7 @@ def repeats(out, read, save, prices, grid):
                                    **binary(part.result, part[name])[0]))
         for ref in models[:2]:
             pairs.append(dict(seed=seed, reference=ref,
-                              **paired(f, "HoldBatter", ref, out.config["research"])))
+                              **paired(f, challenger, ref, out.config["research"])))
         for year, fraction, edge, cap in grid.index:
             d = prices if year == "all" else prices[prices.year == int(year)]
             row = dict(seed=seed, year=year, fraction=fraction, edge=edge, cap=cap)

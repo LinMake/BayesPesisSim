@@ -144,3 +144,4 @@ For sampled runners, see [historical runner validation](studies/runner-validatio
 and [joint player abilities and team defense](studies/joint-matches.md).
 Then check [independent seeds and separate first-base attempts and success](studies/first-attempt.md).
 The [hold and pickoff audit](studies/first-holds.md) compares simulated and observed first-base frequencies.
+Continue with [empty-base reach and batting rotation](studies/reach-rotation.md) to trace how those situations arise.
