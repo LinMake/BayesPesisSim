@@ -77,6 +77,45 @@ def choose(intercept, slope, q, u):
 
 
 @njit(cache=True)
+def partition_draw(extra, r, j, outs, q, u, hold, pick):
+    """Relative mass changes for hold and pickoff, preserving joint destinations."""
+    cdf, slope, _, _ = extra
+    h, p = 9 + outs, 12 + outs
+    u *= 1 + hold * cdf[r, j, h, -1] + pick * cdf[r, j, p, -1]
+    lo, hi = 0, 124
+    while lo < hi:
+        mid = (lo + hi) // 2
+        x = cdf[r, j, outs, mid] + q * slope[r, j, outs, mid]
+        x += hold * cdf[r, j, h, mid] + pick * cdf[r, j, p, mid]
+        if u < x:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+@njit(cache=True)
+def record_first(row, extra, r, j, outs, item, q, hold, pick):
+    """Integrate latent classes conditional on the accepted joint destination."""
+    mass = extra[1][r, j]
+    start = 6 + 6 * outs
+    offset = 133 + 10 * outs
+    total = 0.0
+    weights = (1.0 - q, float(q), 1.0 + hold, 1.0 + pick, 1.0, 1.0)
+    for k in range(6):
+        total += weights[k] * mass[start + k, item]
+    if total <= 0:
+        raise ValueError("Unsupported accepted destination")
+    for k in range(6):
+        row[offset + k] += weights[k] * mass[start + k, item] / total
+    row[offset + 6] += 1
+    row[offset + 7] += item >= 25 or (item % 25 < 24 and (item % 25 & 6) > 0)
+    norm = 1 + hold * extra[0][r, j, 9 + outs, -1] + pick * extra[0][r, j, 12 + outs, -1]
+    row[offset + 8] += extra[2][r, j, outs] / norm
+    row[offset + 9] += q * extra[2][r, j, outs] / norm
+
+
+@njit(cache=True)
 def available_choice(cdf, used, u):
     """Keep regular mass and remove already-used joker mass before drawing."""
     total = 1.0 - cdf[2]
@@ -345,11 +384,15 @@ def turn(
         u = np.random.random()
         use_first = False
         chance = -1.0
+        hold = pick = 0.0
         # Three columns per intervention, ordered by base mask and then outs.
         if state % 8 == 1 or (probs.shape[1] == 6 and state % 8 == target):
             outs = state // 8 + 3 * int(state % 8 != 1)
             q = proposal_rate(probs, matchup, slot, outs, owners[0])
             use_first = state % 8 == 1 and q >= 0
+            if use_first and matchup is not None and matchup.shape[2] == 39:
+                hold = matchup[0, slot, 13 + owners[0]]
+                pick = matchup[0, slot, 26 + owners[0]]
             if use_first and matchup is not None and matchup.shape[2] == 91:
                 # Three blocks of 13 owners each, indexed by outs.
                 key_index = 13 + 13 * outs + owners[0]
@@ -363,6 +406,8 @@ def turn(
             if q < 0:
                 q = rate[r, j, outs]
                 item = np.searchsorted(base[r, j, state], u, side="right")
+            elif hold != 0 or pick != 0:
+                item = partition_draw(extra, r, j, outs, q, u, hold, pick)
             else:
                 item = first_draw(extra, r, j, outs, q, u, chance)
             if outs >= probs.shape[1] - 3:
@@ -386,7 +431,9 @@ def turn(
             ):
                 u = np.random.random()
                 # Retry the same proposal, including its runner identity.
-                if use_first:
+                if hold != 0 or pick != 0:
+                    item = partition_draw(extra, r, j, state // 8, q, u, hold, pick)
+                elif use_first:
                     item = first_draw(extra, r, j, state // 8, q, u, chance)
                 else:
                     item = np.searchsorted(base[r, j, state], u, side="right")
@@ -473,6 +520,8 @@ def turn(
                     totals[regular, 139] += jumped
             regular += 1
         # Optional regulation counters. No extra random draws.
+        if matchup is not None and totals.shape[1] == 163 and state % 8 == 1:
+            record_first(totals[slot], extra, r, j, state // 8, item, q, hold, pick)
         if totals.shape[1] > 9 and inning < 4:
             totals[slot, 9 + state] += 1
             totals[slot, 33 + state] += item // 25
@@ -585,6 +634,8 @@ def games(
         if matchups is None:
             raise ValueError("Runner tracking requires matchups")
         width = 133
+        if matchups.shape[-1] == 39:
+            width = 163
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]

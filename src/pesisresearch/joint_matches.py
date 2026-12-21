@@ -80,6 +80,12 @@ def table(name, baseline, models, ids, arms, opponents):
 class JointMatches(RunnerTracking):
     offset = 0
 
+    def simulation_inputs(self, year, args):
+        return args
+
+    def record_slots(self, year, name, slots):
+        self.coverage.extend(coverage(slots, year, name))
+
     def matchup_table(self, name):
         return table(name, self.tilt("Run2"), self.models, self.ids, self.pitchers, self.opponents)
 
@@ -146,7 +152,7 @@ class JointMatches(RunnerTracking):
             scores, slots = synchronized(
                 n,
                 seed,
-                *args,
+                *self.simulation_inputs(year, args),
                 target=4,
                 offset=self.offset,
                 choices=choices,
@@ -156,7 +162,7 @@ class JointMatches(RunnerTracking):
                 tracking=self.lookup(year)
             )
             np.testing.assert_allclose(slots[:, :, :, 33:57].sum((2, 3)), scores[:, 1:3])
-            self.coverage.extend(coverage(slots, year, name))
+            self.record_slots(year, name, slots)
             return scores, np.ascontiguousarray(slots[:, :, :, :3])
 
         return simulate
