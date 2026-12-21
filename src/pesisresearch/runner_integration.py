@@ -5,6 +5,14 @@ Core chain: #1 movement_rows (extract) -> #4 movement_checks (audit) -> #3 movem
 conditional (compiled owner update in the engine). --events adds a schema smoke check of #6
 runner_outcomes -> #7 joint_advance, kept apart from the simulator.
 
+Trailing skips: a second replay adds verified state-neutral skip records of later batters after
+an active batter's plays, plus genuine batter changes. The core chain checks that #1 recovers
+exactly the scripted rows with movement and kunnari credit intact and that they flow through #4,
+#3, #5 and #2 exactly like the same replay without the skip records. --events checks that #1
+and #6 mark the same plays as a plain reading of the rule (also on shuffled, randomly perturbed
+inputs), that #6 labels do not change and that #7 keeps the recovered records. Genuine changes
+stay quarantined everywhere. Raw (normalize=False) and normalized counts are printed as notes.
+
 Sibling modules are imported lazily inside the stages. A missing module or API is a failure
 (exit 2) and nothing runs. Any failed check exits 1. Only a complete run exits 0.
 
@@ -45,9 +53,10 @@ COUNTED = (
 # "module": [attribute or "function:parameter"]. Owner branch in the label.
 REQUIRED = {
     "pesisresearch.movement_rows": [
-        "build_rows:credit", "reasons", "coverage", "compare", "transitions", "AUDIT",
+        "build_rows:credit", "build_rows:normalize", "reasons", "coverage", "compare",
+        "transitions", "recoveries", "trailing_skips", "AUDIT",
     ],
-    "pesisresearch.batter_conflicts": ["batter_conflicts", "summary"],
+    "pesisresearch.batter_conflicts": ["batter_conflicts:normalize", "summary"],
     "pesisresearch.movement_checks": [
         "validate_assignment:kunnari", "validate_assignment:technical", "row_reasons", "audit",
         "prefilter", "pack_sources",
@@ -57,6 +66,7 @@ REQUIRED = {
     ],
     "pesisresearch.movement_chains": [
         "track:owners_fn", "track:audit_fn", "summarize", "evaluate:fit", "compare", "read",
+        "matched:draws",
     ],
     "pesisresearch.runner_tracking": ["compile_lookup", "fold_lookup:fit", "read_rows"],
     "pesisresearch.conditional": [
@@ -65,8 +75,12 @@ REQUIRED = {
     "pesisresearch.second": ["synchronized:tracking"],
 }
 EVENTS = {
-    "pesisresearch.runner_outcomes": ["outcomes", "link", "RECORD"],
-    "pesisresearch.joint_advance": ["adapt", "COLUMNS", "funnel", "common", "reasons"],
+    "pesisresearch.runner_outcomes": [
+        "outcomes:normalize", "link", "RECORD", "trailing_skips", "skip_changes",
+    ],
+    "pesisresearch.joint_advance": [
+        "adapt", "COLUMNS", "funnel", "common", "reasons", "shifts", "summary", "KNOWN",
+    ],
 }
 OWNERS = {
     "movement_rows": "#1 research/runner-extract",
@@ -253,7 +267,11 @@ def same_rows(expected, got, bounds=INTEGRAL, flags=FLAGS):
 # the batter; "unaligned": an extra action name without an actor; "runner": the marker on the
 # first scoring runner), technical (a technical action), batter (offset of this play's batter
 # ID) and reason (the #1 reason expected for the appearance). Without a reason the appearance
-# is expected valid unless a destination has no traceable source (unknown_runner).
+# is expected valid unless a destination has no traceable source (unknown_runner). Skip
+# records: skip (the action text; the only actor is the play's own batter, or the appearance's
+# first batter with actor="original"), wound (the first "paloi" label becomes "haavoittui", a
+# runner removed without an out) and trim (a verified trailing skip that #1 and #6 must
+# drop; replay(drop=True) leaves these plays out).
 H1 = [  # first through third, stranded: (0,1) (1,10) (10,20) (20,24)
     [(("b", None, None), 0, 0)],
     [((None, 1, None), 0, 1)],
@@ -351,9 +369,49 @@ HB = [  # the batter ID changes inside an appearance: (1,3) with a second batter
     [((None, None, None), 0, 3)],
 ]
 NEGATIVE = ["HKU", "HKN", "HKC", "HT", "HC", "HCT", "HB"]
+CONFLICT = "batter_conflict"
+
+
+def skip(batter=500, action="skip", runs=0, outs=0, target=(1, 2, 3), **o):
+    """A record of the batter at this offset; a state-neutral pure skip unless told otherwise."""
+    return (target, runs, outs, dict(batter=batter, skip=action, **o))
+
+
+def trim(batter=500):
+    """A verified trailing skip record of a later batter."""
+    return skip(batter, trim=True)
+
+
+# Verified trailing skips: the active batter's movement or runner credit followed only by
+# state-neutral skip records of one or more later batters. #1 and #6 drop them.
+SK1 = [[H1[0][0], trim()], [H1[1][0], trim()], H1[2], H1[3]]  # batter to first; runner credit
+SK2 = [H2[0], H2[1] + [trim(), trim(501)], H2[2] + [trim(), trim(501), trim()], H2[3], H2[4]]
+SK3 = [[K1, trim(), trim(501)], HOME + [trim()], END]  # kunnari credit, then a runner scores
+SK4 = [  # a runner out (1,9), then a runner wounded (9,9), each followed by a skip record
+    H1[0], [(("b", None, None), 0, 1), trim()],
+    [(("b", None, None), 0, 0, dict(wound=True)), trim(501)], END,
+]
+SKI = [[HC[0][0], trim()], HC[1], HC[2]]  # trimmed, then still rejected (outs_exceed_departures)
+# Genuine batter changes, never trimmed: a later batter's record after (1,10), runner from
+# first to second and the batter out.
+A2 = H1[1][0]
+GR = [H1[0], [A2, skip(reason=CONFLICT), skip(0)], H1[2], H1[3]]  # the original batter returns
+GL = [H1[0], [A2, skip(action="laiton", reason=CONFLICT)], H1[2], H1[3]]  # live action
+GLS = [H1[0], [A2, skip(action="laiton", reason=CONFLICT), skip()], H1[2], H1[3]]  # live, skip
+GM = [H1[0], [A2, skip(action="skip|eteni", reason=CONFLICT)], H1[2], H1[3]]  # extra label
+GO = [H1[0], [A2, skip(outs=1, reason=CONFLICT)], H1[2]]  # an out on the skip record
+GRUN = [H1[0], [A2, skip(runs=1, reason=CONFLICT)], H1[2], H1[3]]  # a run on the skip record
+GN = [H1[0], [A2, skip(target=(None, None, 2), reason=CONFLICT)], [((None, None, 3), 0, 1)],
+      H1[3]]  # the snapshot changes on the skip record (second to third)
+GW = [H1[0], [A2, skip(actor="original", reason=CONFLICT)], H1[2], H1[3]]  # wrong actor
+GA = [H1[0], [skip(0), skip(reason=CONFLICT)], H1[1], H1[2], H1[3]]  # all skips
+TRIMMED = ["SK1", "SK2", "SK3", "SK4", "SKI"]
+GENUINE = ["GR", "GL", "GLS", "GM", "GO", "GRUN", "GN", "GW", "GA"]
 SCRIPTS = dict(
     H1=H1, H2=H2, H3A=H3A, H3B=H3B, HS=HS, HI=HI, HC=HC, HCT=HCT, HU=HU, HK1A=HK1A, HK1B=HK1B,
     HK2A=HK2A, HK2B=HK2B, HK3A=HK3A, HK3B=HK3B, HKU=HKU, HKN=HKN, HKC=HKC, HT=HT, HB=HB,
+    SK1=SK1, SK2=SK2, SK3=SK3, SK4=SK4, SKI=SKI, GR=GR, GL=GL, GLS=GLS, GM=GM, GO=GO,
+    GRUN=GRUN, GN=GN, GW=GW, GA=GA,
 )
 EXPECTED = {
     "kunnari_unverified": (("needs_evidence",), "unverified kunnari"),
@@ -422,7 +480,7 @@ def schedule(year, game, shuffle=None, extra=()):
     return halves + list(extra)
 
 
-def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=()):
+def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=(), drop=False):
     """Synthetic states, plays and expected labels in the repository column names.
 
     Each season has `games` games of H1, H2, H3A, H3A, H3B and the six kunnari halves. The
@@ -430,12 +488,15 @@ def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=()):
     batter-change halves (NEGATIVE), and HI in training seasons or HU in the evaluation season.
     shuffle: a year whose ambiguous halves swap H3A and H3B (changes labels, not states).
     extra: further half script names (or scripts) for the first game of every season.
+    drop: leave out the plays scripted as verified trailing skips (trim). States, labels and
+    the sequence numbers of all other plays stay the same.
 
     The expected labels are for checking only and never enter the pipeline: masked sources,
-    valid and reason as #1 should export them, raw1-raw3 the unmasked sources, and the kunnari
-    evidence columns.
+    valid and reason as #1 should export them, raw1-raw3 the unmasked sources, the kunnari
+    evidence columns, trimmed (scripted trailing skips) and raw_reason (the reason without
+    normalization: batter_conflict wherever a play is trimmed).
     """
-    states, plays, labels = [], [], []
+    states, plays, labels, trims = [], [], [], []
     for year in years:
         for g in range(games):
             game = year * 100 + g
@@ -461,6 +522,11 @@ def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=()):
                         ids, acts = actors(before, after, hitter, r, added, o.get("kunnari"))
                         if "actors" in o:
                             ids, acts = o["actors"], o["actions"]
+                        if o.get("wound"):
+                            acts = acts.replace("paloi", "haavoittui", 1)
+                        if "skip" in o:
+                            ids = str(batter if o.get("actor") == "original" else hitter)
+                            acts = o["skip"]
                         if o.get("technical"):
                             acts = "|".join(["technical"] + [x for x in acts.split("|") if x])
                         seq += 1
@@ -471,6 +537,7 @@ def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=()):
                                  runs_added=r, actors=ids, actions=acts, outs_before=outs,
                                  outs_added=added, outs_after=outs + added)
                         )
+                        trims.append(bool(o.get("trim")))
                         before, outs, runs = after, outs + added, runs + r
                     t = 24 if outs >= 3 else 8 * outs + sum(
                         1 << b for b in range(3) if before[b] is not None
@@ -479,6 +546,7 @@ def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=()):
                            start.index(p) + 1 if p in start else -1 for p in before]
                     why = [o["reason"] for o in opts if "reason" in o]
                     reason = why[0] if why else "unknown_runner" if -1 in src else "ok"
+                    trimmed = sum(bool(o.get("trim")) for o in opts)
                     marks = [o.get("kunnari") for o in opts if o.get("kunnari")]
                     evidence = (
                         "none" if not marks else "kunnari" if marks == [True]
@@ -495,14 +563,120 @@ def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=()):
                              valid=reason == "ok", reason=reason, **dict(zip(RAW, src)),
                              kunnari=int(evidence == "kunnari"), marker=bool(marks),
                              technical=any(o.get("technical", False) for o in opts),
-                             evidence=evidence, script=name if isinstance(name, str) else "")
+                             evidence=evidence, script=name if isinstance(name, str) else "",
+                             trimmed=trimmed, raw_reason=CONFLICT if trimmed else reason)
                     )
                     if t == 24:
                         before = [None] * 3
     p = pd.DataFrame(plays)
     cols = [c for c in p if c.endswith(("_before", "_after")) and c[0] in "fst" and "outs" not in c]
     p[cols] = p[cols].astype("Int64")
+    if drop:
+        p = p[~np.array(trims, bool)].reset_index(drop=True)
     return pd.DataFrame(states), p, pd.DataFrame(labels)
+
+
+def skipped(ctx):
+    """The trailing-skip replay (default halves plus TRIMMED and GENUINE in the first game of
+    every season) and its plays without the scripted skips, built once per run."""
+    if "skip_replay" not in ctx:
+        states, plays, labels = replay(extra=TRIMMED + GENUINE)
+        ctx["skip_replay"] = states, plays, labels, replay(extra=TRIMMED + GENUINE, drop=True)[1]
+    return ctx["skip_replay"]
+
+
+def scripted(plays, twin):
+    """True for plays of `plays` missing from `twin` (by game and sequence), aligned to plays."""
+    gone = pd.MultiIndex.from_frame(twin[["game_id", "sequence"]])
+    keys = pd.MultiIndex.from_frame(plays[["game_id", "sequence"]])
+    return pd.Series(~keys.isin(gone), index=plays.index)
+
+
+def reference_skips(plays):
+    """A plain per-group reading of the shared trailing-skip rule, aligned to plays.index.
+
+    Per HALF + appearance in sequence order, original is the first non-null batter. The suffix
+    from the first play of a non-null other batter to the end is marked when the group has an
+    earlier play of original that is not a pure skip and every suffix play is a pure skip
+    (actions exactly skip) of a non-null later batter whose only actor is himself, with no run,
+    no added out (and outs_after == outs_before), unchanged bases and an unbroken chain.
+    """
+    p = plays.reset_index(drop=True)
+    mark = np.zeros(len(p), bool)
+    first = p.groupby(KEYS, sort=False, dropna=False).batter.transform("first")
+    later = p.batter.notna() & first.notna() & p.batter.ne(first)
+    wanted = set(map(tuple, p.loc[later, KEYS].to_numpy().tolist()))
+    outs = "outs_before" in p and "outs_after" in p
+
+    def snap(r, when):
+        return tuple(None if pd.isna(r[f"{b}_{when}"]) else int(r[f"{b}_{when}"]) for b in BASES)
+
+    def pure(r):
+        return pd.notna(r.actions) and [a for a in str(r.actions).split("|") if a] == ["skip"]
+
+    for key, g in p.groupby(KEYS, sort=False, dropna=False):
+        if tuple(key) not in wanted:
+            continue
+        g = g.sort_values("sequence", kind="mergesort")
+        rows = [r for _, r in g.iterrows()]
+        original = next(r.batter for r in rows if pd.notna(r.batter))
+        start = next(i for i, r in enumerate(rows) if pd.notna(r.batter) and r.batter != original)
+        if not any(pd.notna(r.batter) and r.batter == original and not pure(r)
+                   for r in rows[:start]):
+            continue
+        ok = True
+        for prev, r in zip(rows[start - 1:], rows[start:]):
+            ok = ok and pd.notna(r.batter) and bool(r.batter != original) and pure(r)
+            ok = ok and pd.notna(r.actors) and str(r.actors).split(",") == [str(int(r.batter))]
+            ok = ok and bool(r.runs_added == 0) and bool(r.outs_added == 0)
+            ok = ok and (not outs or bool(r.outs_after == r.outs_before))
+            ok = ok and snap(r, "before") == snap(r, "after") == snap(prev, "after")
+        if ok:
+            mark[g.index[start:]] = True
+    return pd.Series(mark, index=plays.index)
+
+
+def perturb(plays, rng, share=0.5):
+    """A shuffled copy of plays (new index, new row order) in which about `share` of the plays
+    of appearances with a later batter get one random change that may break the rule."""
+    p = plays.copy()
+    p["batter"] = p.batter.astype("Int64")
+    first = p.groupby(KEYS).batter.transform("first")
+    later = p.batter.ne(first)
+    touched = p[KEYS].merge(p.loc[later, KEYS].drop_duplicates().assign(_t=True), on=KEYS,
+                            how="left")._t.eq(True).to_numpy()
+    edits = 0
+    for i in np.flatnonzero(touched):
+        if rng.random() > share:
+            continue
+        edits += 1
+        own, orig = p.batter.iat[i], first.iat[i]
+        kind = rng.integers(9)
+        col = p.columns.get_loc
+        if kind == 0:
+            p.iat[i, col("actors")] = rng.choice([str(orig), "", f"{own},{own}", str(own + 1)])
+        elif kind == 1:
+            p.iat[i, col("actions")] = rng.choice(["skip|eteni", "laiton", "", "skip|skip"])
+        elif kind == 2:
+            p.iat[i, col("runs_added")] = 1
+        elif kind == 3:
+            p.iat[i, col("outs_added")] = 1
+        elif kind == 4:
+            p.iat[i, col("outs_after")] = p.outs_after.iat[i] + 1
+        elif kind == 5:
+            b = BASES[rng.integers(3)]
+            p.iat[i, col(f"{b}_after")] = pd.NA if rng.random() < 0.5 else SUB
+        elif kind == 6:
+            p.iat[i, col(f"{BASES[rng.integers(3)]}_before")] = SUB
+        elif kind == 7:
+            p.iat[i, col("batter")] = orig if rng.random() < 0.5 else pd.NA
+        else:  # turn the play into a pure skip of its own batter
+            p.iat[i, col("actions")] = "skip"
+            p.iat[i, col("actors")] = str(own) if pd.notna(own) else ""
+    order = rng.permutation(len(p))
+    p = p.iloc[order]
+    p.index = pd.Index(rng.permutation(len(p)) * 7 + 3)
+    return p, edits
 
 
 def deterministic(moves, split=None):
@@ -1016,13 +1190,208 @@ def stage_events(ctx, out):
             and report.common.sum() == len(frame) and not report.only_other.any())
 
 
+def stage_skips(ctx, out):
+    from .batter_conflicts import batter_conflicts
+    from .movement_chains import compare, matched, track
+    from .movement_checks import audit, prefilter, validate_assignment
+    from .movement_model import diagnostics, fit_lookup, reason
+    from .movement_rows import build_rows, recoveries, trailing_skips
+    from .runner_tracking import compile_lookup, fold_lookup
+
+    states, plays, labels, twin = skipped(ctx)
+    expect = scripted(plays, twin)
+    marked = trailing_skips(plays)
+    out.add("#1 trailing_skips marks exactly the scripted skip records",
+            marked.index.equals(plays.index) and marked.eq(expect).all()
+            and reference_skips(plays).eq(expect).all(),
+            dict(marked=int(marked.sum()), scripted=int(expect.sum())))
+    rows, raw = build_rows(states, plays), build_rows(states, plays, normalize=False)
+    clean = build_rows(states, twin)
+    problems = check_rows(rows) + check_rows(raw)
+    out.add("normalized and raw rows follow the shared contract", not problems, problems)
+    z = rows.merge(labels, on=KEYS, suffixes=("", "_expected"), validate="1:1")
+    r = raw.merge(labels, on=KEYS, suffixes=("", "_expected"), validate="1:1")
+    ok = len(z) == len(r) == len(labels) == len(rows)
+    for c in ["s", "item", *SOURCES, "valid", "reason", "kunnari", "evidence"]:
+        ok &= z[c].eq(z[c + "_expected"]).all()
+    ok &= z.skips.eq(z.trimmed).all() and z.normalized.eq(z.trimmed.gt(0)).all()
+    ok &= r.reason.eq(r.raw_reason).all() and r.skips.eq(0).all() and not r.normalized.any()
+    out.add("#1 reasons as scripted: normalized rows recovered, raw rows batter_conflict", ok,
+            z[z.normalized | z.reason.eq(CONFLICT)].groupby(["script", "reason"]).size()
+            .to_dict())
+    cols = [c for c in rows.columns if c not in ("skips", "normalized")]
+    out.add("#1 normalized rows equal the rows of the same replay without the skip records",
+            rows[cols].equals(clean[cols]) and not clean.normalized.any())
+    k = z[z.script.eq("SK3") & z.kunnari.eq(1)]
+    m = z[z.script.eq("SK1") & z.normalized]
+    out.add("#1 active batter's movement and kunnari credit kept, normalized=True",
+            len(k) == 3 and k.valid.all() and k.normalized.all() and k.skips.eq(2).all()
+            and (k[SOURCES].to_numpy() == [0, 0, 4]).all() and set(k["item"]) == {29}
+            and len(m) == 6 and m.valid.all() and set(map(tuple, m[SOURCES].to_numpy()))
+            == {(4, 0, 0), (0, 1, 0)} and r[r.script.isin(TRIMMED) & r.trimmed.gt(0)]
+            .reason.eq(CONFLICT).all())
+    rec = recoveries(raw, rows)
+    gained = int(rec[rec.recovered].n.sum())
+    want = int((labels.trimmed.gt(0) & labels.reason.eq("ok")).sum())
+    moved = raw.reason.ne(rows.reason)
+    out.add("#1 recoveries: only normalized rows change, none leaves ok",
+            gained == want > 0 and not (raw.valid & ~rows.valid).any()
+            and (~moved | rows.normalized).all() and rec.n.sum() == rows.normalized.sum(),
+            rec[["before", "after", "recovered", "n"]].to_dict("records"))
+    d = batter_conflicts(rows, states, plays).merge(labels[KEYS + ["script"]], on=KEYS)
+    left = int((labels.trimmed.gt(0) & labels.reason.ne("ok")).sum())
+    res = d.resolution.value_counts().to_dict()
+    out.add("#1 batter_conflicts: recovered, normalized_invalid, genuine changes stay conflict",
+            res == {"recovered": want, "normalized_invalid": left,
+                    "conflict": int(labels.reason.eq(CONFLICT).sum())}
+            and d[d.script.isin(GENUINE)].resolution.eq("conflict").all(), res)
+    a, pre = audit(rows), prefilter(rows)
+    back = rows[rows.normalized & rows.valid]
+    bad = [t for t in back.itertuples(index=False)
+           if validate_assignment(t.s, t.item, (t.src1, t.src2, t.src3), t.kunnari, t.technical)
+           != () or reason(t.s, t.item, (t.src1, t.src2, t.src3), t.kunnari) != ""]
+    out.add("#4/#3: recovered rows legal with their own evidence, no impossible valid row",
+            not bad and len(back) == want and a["valid_impossible_rows"] == 0
+            and a["valid_exception_rows"] == 0 and a["valid_unresolved_rows"] == 0
+            and pre["potential_false_exclusions"] == 0 and pre["accepted"] == rows.valid.sum(),
+            dict(recovered=len(back), rejected=len(bad)))
+    lookup, before = fit_lookup(rows, EVAL), fit_lookup(raw, EVAL)
+    out.add("#3 lookup from normalized rows equals the lookup without the skip records",
+            not check_lookup(lookup) and same_lookup(lookup, fit_lookup(clean, EVAL)))
+    d1, d0 = (diagnostics(x, EVAL).set_index(["s", "item"]) for x in (rows, raw))
+    diff = (d1.train - d0.train.reindex(d1.index, fill_value=0))
+    kdiff = (d1.train_kunnari - d0.train_kunnari.reindex(d1.index, fill_value=0))
+    past = rows.valid & ~raw.valid & (rows.year < EVAL)
+    gain = rows[past].groupby(["s", "item"]).size()
+    kgain = rows[past & rows.kunnari.eq(1)].groupby(["s", "item"]).size()
+    out.add("#3 support grows by exactly the recovered training rows, kunnari included",
+            diff[diff != 0].to_dict() == gain.to_dict()
+            and kdiff[kdiff != 0].to_dict() == kgain.to_dict() == {(0, 29): 2},
+            {str(key): int(n) for key, n in gain.items()})
+    late = rows[rows.year == EVAL]
+    tracked = track(late, lookup, 42)[0]
+    twin_tracked = track(clean[clean.year == EVAL], fit_lookup(clean, EVAL), 42)[0]
+    out.add("#5 tracking normalized rows equals tracking without the skip records",
+            tracked.equals(twin_tracked))
+    cmp, _ = compare(track(raw[raw.year == EVAL], before, 42)[0], tracked)
+    c = cmp[cmp.method.eq("sampled") & cmp.depth.eq("all")].set_index("base")
+    out.add("#5 compare raw -> normalized: units gained, none lost",
+            c.loc["all", "after_only"] > 0 and c.loc["all", "before_only"] == 0,
+            c.loc["all", ["common", "before_only", "after_only"]].to_dict())
+    flows, units = matched(raw, rows, [42, 43], years=[EVAL], min_support=5,
+                           draws=("row", "appearance"), fit=fit_lookup)
+    roots = units.root.value_counts().to_dict() if len(units) else {}
+    common = flows[flows.seed.eq("pooled") & flows.year.eq("all") & flows["base"].eq("all")]
+    out.add("#5 matched seeds raw -> normalized: no sample-only divergence",
+            "sample" not in roots and len(common) == 2, dict(roots=roots, common=common.set_index(
+                "draws").common.to_dict()))
+    compiled = compile_lookup(lookup)
+    n, folded = fold_lookup(rows, EVAL)
+    old = fit_lookup(build_rows(states, plays, credit=False), EVAL)
+    problems = check_compiled(compiled, lookup) + kunnari_halves(
+        compiled, compile_lookup(old), seeds=10)
+    p = plays.groupby(HALF).runs_added.sum()
+    runs = rows.groupby(HALF)["item"].apply(lambda x: (x // 25).sum())
+    out.add("#2 compiled normalized lookup: kunnari owner on third, no duplicate score",
+            not problems and n == len(lookup) and runs.sort_index().equals(p.sort_index())
+            and all(np.array_equal(x, y) for x, y in zip(folded, compiled)), problems[:3])
+    ctx["notes"].append(
+        f"trailing skips #1 raw -> normalized: rows {len(rows)}, valid {int(raw.valid.sum())}"
+        f" -> {int(rows.valid.sum())}, batter_conflict {int(raw.reason.eq(CONFLICT).sum())} -> "
+        f"{int(rows.reason.eq(CONFLICT).sum())}, normalized rows {int(rows.normalized.sum())}, "
+        f"trimmed plays {int(marked.sum())}, resolutions {res}, #3 keys {len(before)} -> "
+        f"{len(lookup)}, #5 sampled units {int(c.loc['all', 'before_eligible'])} -> "
+        f"{int(c.loc['all', 'after_eligible'])}"
+    )
+
+
+def stage_skip_events(ctx, out, seeds=20):
+    from .joint_advance import KNOWN, adapt, reasons, shifts, summary
+    from .movement_rows import trailing_skips as rows_skips
+    from .runner_outcomes import link, outcomes, skip_changes
+    from .runner_outcomes import trailing_skips as outcome_skips
+
+    states, plays, labels, twin = skipped(ctx)
+    expect = scripted(plays, twin)
+    a, b = rows_skips(plays), outcome_skips(plays)
+    out.add("#1 and #6 trailing_skips mark the same scripted plays",
+            a.equals(b) and a.eq(expect).all(), int(a.sum()))
+    order = np.random.default_rng(seeds).permutation(len(plays))
+    shuffled = plays.iloc[order].set_axis(pd.Index(order * 3 + 11))
+    got = [f(shuffled) for f in (rows_skips, outcome_skips)]
+    ok = all(g.index.equals(shuffled.index) and np.array_equal(g.to_numpy(),
+                                                               expect.to_numpy()[order])
+             for g in got)
+    marked, differ, edits = 0, 0, 0
+    for seed in range(seeds):
+        p, n = perturb(plays, np.random.default_rng(seed))
+        x, y, ref = rows_skips(p), outcome_skips(p), reference_skips(p)
+        differ += int((x != y).sum() + (x != ref).sum())
+        differ += not (x.index.equals(p.index) and y.index.equals(p.index))
+        marked += int(x.sum())
+        edits += n
+    out.add("#1 = #6 = plain rule on shuffled and randomly perturbed inputs",
+            ok and differ == 0 and 0 < marked < seeds * expect.sum(),
+            dict(seeds=seeds, edits=edits, marked=marked, unperturbed=int(expect.sum()) * seeds))
+    rec, raw, clean = outcomes(plays), outcomes(plays, normalize=False), outcomes(twin)
+    cols = [c for c in rec.columns if c not in ("skips", "normalized")]
+    out.add("#6 out, wound, hold, advance and score labels identical without the skip records",
+            rec[cols].equals(clean[cols]) and not clean.normalized.any(),
+            rec[rec.normalized].resolution.value_counts().to_dict())
+    tag = labels[KEYS + ["script", "trimmed", "reason"]].rename(columns={"reason": "row"})
+    t, tr, tc = (x.merge(tag, on=KEYS, validate="m:1") for x in (rec, raw, clean))
+    norm, before = t[t.trimmed.gt(0)], tr[tr.trimmed.gt(0)]
+    genuine = [x[x.row.eq(CONFLICT)] for x in (t, tr, tc)]
+    out.add("#6 skips per record; raw run batter_changed; genuine changes stay batter_changed",
+            t.skips.eq(t.trimmed).all() and t.normalized.eq(t.trimmed.gt(0)).all()
+            and len(norm) > 0 and not norm.quarantined.any()
+            and before.reason.eq("batter_changed").all() and before.quarantined.all()
+            and all(len(g) == len(genuine[0]) > 0 and g.reason.eq("batter_changed").all()
+                    and g.quarantined.all() for g in genuine)
+            and set(genuine[0].script) == set(GENUINE) | {"HB"},
+            dict(normalized=len(norm), genuine=len(genuine[0])))
+    linked, linked_raw, linked_clean = (link(x, states) for x in (rec, raw, clean))
+    frame, _ = adapt(linked)
+    frame_raw, _ = adapt(linked_raw)
+    why = reasons(linked).merge(tag, on=KEYS)
+    why_raw = reasons(linked_raw).merge(tag, on=KEYS)
+    kept = why[why.trimmed.gt(0) & why.reason.eq("kept")]
+    s = shifts(linked, linked_raw)
+    status = summary(s, by=["status", "normalized"]).set_index(["status", "normalized"]).n
+    gained = s[s.status.eq("gained")]
+    out.add("#7 keeps the recovered records (gained, normalized) and loses none",
+            frame.equals(adapt(linked_clean)[0]) and len(kept) > 0
+            and len(frame) - len(frame_raw) == len(kept) == gained.n.sum()
+            and gained.normalized.all() and s[s.status.eq("lost")].n.sum() == 0
+            and why_raw.merge(kept[KEYS + ["origin"]], on=KEYS + ["origin"])
+            .reason.eq("quarantined").all(), {str(k): int(v) for k, v in status.items()})
+    gq = [w[w.row.eq(CONFLICT)].reason for w in (why, why_raw)]
+    out.add("#7 genuine batter changes stay quarantined; skips and normalized are known columns",
+            all(g.eq("quarantined").all() and len(g) for g in gq)
+            and {"skips", "normalized"} <= KNOWN)
+    changes = skip_changes(linked_raw, linked)
+    out.add("#6 skip_changes counts every normalized record",
+            changes[changes.normalized.astype(bool)].n.sum() == len(norm),
+            changes.groupby(["resolution_raw", "resolution"]).n.sum().to_dict())
+    ctx["notes"].append(
+        f"trailing skips #6 raw -> normalized: records {len(rec)}, batter_changed "
+        f"{int(raw.reason.eq('batter_changed').sum())} -> "
+        f"{int(rec.reason.eq('batter_changed').sum())}, quarantined {int(raw.quarantined.sum())}"
+        f" -> {int(rec.quarantined.sum())}, normalized records {len(norm)}; #7 kept "
+        f"{len(frame_raw)} -> {len(frame)}, shifts {s.groupby('status').n.sum().to_dict()}; "
+        f"parity {seeds} perturbed seeds, {edits} edits, {marked} plays marked by both"
+    )
+
+
 STAGES = [
     ("extract #1", stage_extract),
     ("audit #4/#3", stage_audit),
     ("lookup #3", stage_lookup),
     ("chains #5", stage_chains),
     ("simulator #2", stage_simulator),
+    ("skips #1->#2", stage_skips),
 ]
+EVENT_STAGES = [("events #6->#7", stage_events), ("skips #6->#7", stage_skip_events)]
 
 
 def main(argv=None, required=None):
@@ -1041,7 +1410,7 @@ def main(argv=None, required=None):
         print(f"using {name} from {Path(sys.modules[name].__file__).as_posix()}")
     states, plays, labels = replay()
     ctx = dict(states=states, plays=plays, labels=labels, notes=[])
-    stages = STAGES + ([("events #6->#7", stage_events)] if args.events else [])
+    stages = STAGES + (EVENT_STAGES if args.events else [])
     checks = Checks()
     for name, stage in stages:
         out = Checks()

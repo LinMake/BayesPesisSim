@@ -114,6 +114,29 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(ri.check_compiled(compiled, lookup))
 
 
+def consistent(case, states, plays):
+    """States agree with the first and last play of each appearance; halves are complete."""
+    p = plays.sort_values("sequence")
+    first = p.drop_duplicates(ri.KEYS).set_index(ri.KEYS)
+    last = p.drop_duplicates(ri.KEYS, keep="last").set_index(ri.KEYS)
+    s = states.set_index(ri.KEYS)
+    first, last = first.reindex(s.index), last.reindex(s.index)
+    bits = list(enumerate(ri.BASES))
+    mask = sum(first[f"{b}_before"].notna().astype(int) * (1 << i) for i, b in bits)
+    case.assertTrue((s.s == 8 * first.outs_before + mask).all())
+    dest = sum(last[f"{b}_after"].notna().astype(int) * (1 << i) for i, b in bits)
+    t = np.where(last.outs_after >= 3, 24, 8 * last.outs_after + dest)
+    case.assertTrue((s.t == t).all())
+    case.assertTrue((s.runs == p.groupby(ri.KEYS).runs_added.sum().reindex(s.index)).all())
+    case.assertFalse(p.duplicated(["game_id", "sequence"]).any())
+    # Halves start empty and appearances are consecutive from 1.
+    for _, g in states.groupby(ri.HALF):
+        case.assertEqual(g.appearance.tolist(), list(range(1, len(g) + 1)))
+        case.assertEqual(g.s.iloc[0], 0)
+        case.assertEqual(g.t.iloc[-1], 24)
+        case.assertTrue((g.s.iloc[1:].to_numpy() == g.t.iloc[:-1].to_numpy()).all())
+
+
 class ReplayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -147,25 +170,7 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(ambiguous.src3.value_counts().to_dict(), {2: 12, 1: 6})
 
     def test_states_match_plays(self):
-        p = self.plays.sort_values("sequence")
-        first = p.drop_duplicates(ri.KEYS).set_index(ri.KEYS)
-        last = p.drop_duplicates(ri.KEYS, keep="last").set_index(ri.KEYS)
-        s = self.states.set_index(ri.KEYS)
-        first, last = first.reindex(s.index), last.reindex(s.index)
-        bits = list(enumerate(ri.BASES))
-        mask = sum(first[f"{b}_before"].notna().astype(int) * (1 << i) for i, b in bits)
-        self.assertTrue((s.s == 8 * first.outs_before + mask).all())
-        dest = sum(last[f"{b}_after"].notna().astype(int) * (1 << i) for i, b in bits)
-        t = np.where(last.outs_after >= 3, 24, 8 * last.outs_after + dest)
-        self.assertTrue((s.t == t).all())
-        self.assertTrue((s.runs == p.groupby(ri.KEYS).runs_added.sum().reindex(s.index)).all())
-        self.assertFalse(p.duplicated(["game_id", "sequence"]).any())
-        # Halves start empty and appearances are consecutive from 1.
-        for _, g in self.states.groupby(ri.HALF):
-            self.assertEqual(g.appearance.tolist(), list(range(1, len(g) + 1)))
-            self.assertEqual(g.s.iloc[0], 0)
-            self.assertEqual(g.t.iloc[-1], 24)
-            self.assertTrue((g.s.iloc[1:].to_numpy() == g.t.iloc[:-1].to_numpy()).all())
+        consistent(self, self.states, self.plays)
 
     def test_actors_are_participants(self):
         unaligned = 0
@@ -250,6 +255,102 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(success // 25, 1)
             self.assertEqual(nxt, hitter + 1)
             self.assertIn(runs, (1, 2))
+
+
+class SkipReplayTests(unittest.TestCase):
+    """The trailing-skip fixture and the plain reading of the shared rule."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.states, cls.plays, cls.labels, cls.twin = ri.skipped({})
+        cls.expect = ri.scripted(cls.plays, cls.twin)
+
+    def test_default_replay_unchanged(self):
+        _, plays, labels = ri.replay()
+        self.assertFalse(labels.trimmed.any())
+        self.assertTrue(labels.raw_reason.eq(labels.reason).all())
+        self.assertFalse(plays.actions.str.split("|").map(lambda x: "skip" in x).any())
+
+    def test_twin_drops_only_scripted_skips(self):
+        states, twin, labels = ri.replay(extra=ri.TRIMMED + ri.GENUINE, drop=True)
+        pd.testing.assert_frame_equal(states, self.states)
+        pd.testing.assert_frame_equal(labels, self.labels)
+        pd.testing.assert_frame_equal(twin, self.twin)
+        consistent(self, self.states, self.plays)
+        consistent(self, self.states, self.twin)
+        dropped = self.plays[self.expect]
+        self.assertEqual(len(dropped), len(self.plays) - len(self.twin))
+        self.assertEqual(len(dropped), 13 * 3)
+        self.assertTrue(dropped.actions.eq("skip").all())
+        self.assertTrue(dropped.actors.eq(dropped.batter.astype(str)).all())
+        self.assertTrue(dropped.runs_added.eq(0).all() and dropped.outs_added.eq(0).all())
+        self.assertTrue(dropped.outs_after.eq(dropped.outs_before).all())
+        for b in ri.BASES:
+            x, y = dropped[f"{b}_before"], dropped[f"{b}_after"]
+            self.assertTrue(((x == y) | (x.isna() & y.isna())).fillna(False).all())
+
+    def test_labels(self):
+        labels = self.labels
+        self.assertEqual(ri.check_rows(labels), [])
+        trimmed = labels[labels.trimmed.gt(0)]
+        self.assertEqual(trimmed.groupby("script").trimmed.sum().to_dict(),
+                         dict(SK1=6, SK2=15, SK3=9, SK4=6, SKI=3))
+        self.assertTrue(trimmed.raw_reason.eq(ri.CONFLICT).all())
+        self.assertEqual(trimmed.reason.value_counts().to_dict(),
+                         {"ok": 24, "outs_exceed_departures": 3})
+        conflict = labels[labels.reason.eq(ri.CONFLICT)]
+        self.assertEqual(sorted(set(conflict.script)), sorted(ri.GENUINE + ["HB"]))
+        self.assertEqual(conflict.script.value_counts().unique().tolist(), [3])
+        k = trimmed[trimmed.kunnari.eq(1)]
+        self.assertEqual(set(zip(k.script, k.s, k["item"], k.src3)), {("SK3", 0, 29, 4)})
+        wound = self.plays[self.plays.actions.str.contains("haavoittui")]
+        self.assertEqual(len(wound), 3)
+
+    def test_reference_marks_the_scripted_plays(self):
+        self.assertTrue(ri.reference_skips(self.plays).eq(self.expect).all())
+        order = np.random.default_rng(1).permutation(len(self.plays))
+        shuffled = self.plays.iloc[order].set_axis(pd.Index(order * 5 + 2))
+        got = ri.reference_skips(shuffled)
+        self.assertTrue(got.index.equals(shuffled.index))
+        self.assertTrue(np.array_equal(got.to_numpy(), self.expect.to_numpy()[order]))
+        self.assertFalse(ri.reference_skips(self.twin).any())
+
+    def test_reference_rejects_each_break(self):
+        p = self.plays
+        group = p[self.expect].drop_duplicates(ri.KEYS)[ri.KEYS].iloc[[0]]
+        rows = p.reset_index().merge(group, on=ri.KEYS).set_index("index").index
+        last = rows[-1]
+        breaks = {
+            "actor": ("actors", "1"),
+            "action": ("actions", "skip|eteni"),
+            "run": ("runs_added", 1),
+            "out": ("outs_added", 1),
+            "outs after": ("outs_after", 3),
+            "snapshot": ("first_after", ri.SUB),
+            "return": ("batter", p.batter[rows[0]]),
+        }
+        for name, (col, value) in breaks.items():
+            bad = p.copy()
+            bad.loc[last, col] = value
+            got = ri.reference_skips(bad)
+            self.assertFalse(got[rows].any(), name)
+            self.assertTrue(got.drop(rows).eq(self.expect.drop(rows)).all(), name)
+        # A pure skip of the original batter leaves no active play: nothing is marked.
+        bad = p.copy()
+        bad.loc[rows[0], ["actions", "actors"]] = ["skip", str(p.batter[rows[0]])]
+        self.assertFalse(ri.reference_skips(bad)[rows].any())
+
+    def test_perturb(self):
+        p, edits = ri.perturb(self.plays, np.random.default_rng(0))
+        self.assertGreater(edits, 0)
+        self.assertTrue(p.index.is_unique)
+        self.assertFalse(p.index.equals(self.plays.index))
+        self.assertEqual(sorted(zip(p.game_id, p.sequence)),
+                         sorted(zip(self.plays.game_id, self.plays.sequence)))
+        same, edits = ri.perturb(self.plays, np.random.default_rng(0), share=0)
+        self.assertEqual(edits, 0)
+        self.assertTrue(ri.reference_skips(same).eq(ri.scripted(same, self.twin)).all())
+        self.assertEqual(int(ri.reference_skips(same).sum()), int(self.expect.sum()))
 
 
 class RoundTripTests(unittest.TestCase):
@@ -354,6 +455,26 @@ class CommandTests(unittest.TestCase):
             code, text = run([], required={})
         self.assertEqual(code, 1)
         self.assertIn("FAIL one: check | detail", text)
+
+    def test_event_stages_only_with_events(self):
+        seen = []
+
+        def stage(name):
+            return lambda ctx, out: (seen.append(name), out.add(name, True))
+
+        with mock.patch.object(ri, "STAGES", [("core", stage("core"))]), \
+                mock.patch.object(ri, "EVENT_STAGES", [("events", stage("events"))]):
+            code, text = run([], required={})
+            self.assertEqual((code, seen), (0, ["core"]))
+            code, text = run(["--events"], required={})
+            self.assertEqual((code, seen), (0, ["core", "core", "events"]))
+        self.assertIn("stages run 2/2", text)
+
+    def test_skip_stages_registered(self):
+        self.assertIn(("skips #1->#2", ri.stage_skips), ri.STAGES)
+        self.assertIn(("skips #6->#7", ri.stage_skip_events), ri.EVENT_STAGES)
+        self.assertIn("trailing_skips", ri.REQUIRED["pesisresearch.movement_rows"])
+        self.assertIn("trailing_skips", ri.EVENTS["pesisresearch.runner_outcomes"])
 
     def test_no_sibling_import(self):
         code = (

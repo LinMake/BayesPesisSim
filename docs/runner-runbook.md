@@ -16,13 +16,13 @@ $stamp = Get-Date -Format "yyyyMMddTHHmmss"   # suffix for the --out folders bel
 
 | PR | Branch | Head tested | Module | Role |
 | --- | --- | --- | --- | --- |
-| #1 | research/runner-extract | 7c8214c | movement_rows, batter_conflicts | replay labels and kunnari evidence → `RunnerMovements_<stamp>/rows.csv` |
+| #1 | research/runner-extract | 6d7ed33 | movement_rows, batter_conflicts | replay labels and kunnari evidence → `RunnerMovements_<stamp>/rows.csv` |
 | #4 | research/runner-legality | cfbf9ad | movement_checks | independent legality audit and pre-filter audit (console only) |
 | #3 | research/runner-estimate | 1071b07 | movement_model | chronological empirical lookup, per-appearance folds |
 | #2 | research/runner-simulate | 1a60e46 | runner_tracking, conditional, second | opt-in sampled identities in the engine |
-| #5 | research/runner-chains | d37c930 | movement_chains | identity drift across a half, before/after comparison (diagnostic) |
-| #6 | research/runner-outcomes | 9666902 | runner_outcomes | actor-linked runner fates (training labels) |
-| #7 | research/runner-joint | 2330dfe | joint_advance | joint runner/batter/pitcher/defense effects, funnel, common rows |
+| #5 | research/runner-chains | 885ca5c | movement_chains | identity drift across a half, before/after comparison (diagnostic) |
+| #6 | research/runner-outcomes | d5534e9 | runner_outcomes | actor-linked runner fates (training labels) |
+| #7 | research/runner-joint | 23e7c3e | joint_advance | joint runner/batter/pitcher/defense effects, funnel, common rows |
 | #8 | research/runner-memory | 7e07a40 | runner_memory | temporal evidence updates |
 | #9 | research/runner-precision | aab7bf7 | simulation_precision | paired Monte Carlo noise |
 | #10 | research/runner-handoff | this branch | runner_integration | offline integration check and this runbook |
@@ -49,8 +49,39 @@ The integration command uses only synthetic in-memory data. Its one file, a rows
 round trip, goes to a temporary directory. It exits 0 with `INTEGRATION PASSED` only when every
 stage ran and every check passed. It exits 2 and lists the missing modules or APIs when an
 implementation is absent, and exits 1 on any failed check. Do not continue with private data
-unless it passed. The command is unchanged from round 1, and it should take a few minutes
+unless it passed. The command line is unchanged from round 1, and it should take a few minutes
 (numba compilation and an exhaustive #4/#3 comparison).
+
+Round 3 adds the trailing-skip regression as two more stages (`skips #1->#2`, and `skips #6->#7`
+with `--events`), so a passing run now reports 90 checks across 8 stages. It needs the trailing-skip
+APIs (`movement_rows.trailing_skips`, `build_rows(..., normalize=)`, `recoveries`,
+`batter_conflicts(..., normalize=)`, `movement_chains.matched`, `runner_outcomes.trailing_skips`,
+`outcomes(..., normalize=)`, `skip_changes`, `joint_advance.shifts`, `summary`, `KNOWN`); with an
+older head it exits 2 and names the missing API. The stages use a second synthetic replay in
+which some appearances end with verified skip records of later batters and others contain
+genuine batter changes (a return of the original batter, a live action, a live action before a
+skip, an extra label, an out, a run or a base change on the skip record, a wrong actor, an
+all-skip appearance). They check:
+
+- #1 and #6 `trailing_skips` mark exactly the scripted plays, and agree with each other and with
+  a plain reading of the shared rule on 20 shuffled, randomly perturbed copies.
+- #1 normalized rows equal the rows of the same replay without the skip records: the batter's
+  movement and the verified kunnari (0, 29, [0, 0, 4]) are kept with `normalized` True. Raw
+  rows (`normalize=False`) are `batter_conflict`. One trimmed appearance stays
+  `outs_exceed_departures` (`normalized_invalid`): no other check is waived. Genuine changes stay
+  `batter_conflict` (`conflict`).
+- The recovered rows pass #4 and #3 with their own evidence, add exactly their count to #3
+  support, give the same #3 lookup, #5 tracks and #2 compiled table as the replay without the
+  skips, and score no run twice in the engine.
+- #6 out, wound, hold, advance and score labels are identical with and without the skip
+  records. The raw run and every genuine change give `batter_changed`, quarantined. #7 keeps the
+  recovered records (shift status `gained`, `normalized` True), loses none and keeps excluding
+  the genuine changes.
+
+Two NOTE lines print the raw and normalized counts of the synthetic replay. On the round-3 heads:
+#1 rows 691, valid 615 -> 639, batter_conflict 57 -> 30, 27 normalized rows (39 trimmed plays),
+resolutions recovered 24, normalized_invalid 3, conflict 30; #5 sampled units 162 -> 171; #6
+batter_changed 48 -> 30 records, 18 normalized records; #7 kept 265 -> 280 (15 gained, 0 lost).
 
 ## Preflight inputs
 
@@ -94,18 +125,25 @@ $moves = Latest RunnerMovements; $rows = Join-Path $moves.FullName rows.csv
 `RunnerMovements_<stamp>/` contains these files:
 
 - `rows.csv`: game_id, period, inning, turn, appearance, year, s, t, runs, item, src1, src2,
-  src3, valid, reason, kunnari, marker, technical, evidence, plays, absent. There is one row
-  per regulation state row. Invalid rows have -1 in all sources and a reason. `kunnari` (0/1)
-  is a verified batter kunnari: a `löi kunnarin!` action aligned to the batter, the batter on
-  third and a run credited. `evidence` is none, kunnari, unaligned (absent) or contradicted.
-  These columns are audit data and never enter the lookup key.
+  src3, valid, reason, kunnari, marker, technical, evidence, marker_base, marker_after,
+  batter_base, skips, normalized, plays, absent. There is one row per regulation state row.
+  Invalid rows have -1 in all sources and a reason. `kunnari` (0/1) is a verified batter
+  kunnari: a `löi kunnarin!` action aligned to the batter, the batter on third and a run
+  credited. `evidence` is none, kunnari, unaligned (absent) or contradicted. `skips` counts the
+  trimmed trailing skip plays and `normalized` is skips > 0. These columns are audit data and
+  never enter the lookup key.
 - `reasons.csv`: year, reason, n.
 - `coverage.csv`: year, base, occupied, valid, batter, runner, share.
 - `comparison.csv`: year, marker, status, reason, before, after, change. Before is the round-1
   accounting without the kunnari credit (`build_rows(..., credit=False)`), after is this run.
 - `transitions.csv`: before, after, marker, evidence, n (row-aligned reason changes).
-- `batter_conflicts.csv`, `batter_conflict_summary.csv` (year, replay_batters, category,
-  other_reason, n) and `batter_conflict_overlap.csv`.
+- `batter_conflicts.csv` (now also skips, normalized, reason, resolution),
+  `batter_conflict_summary.csv` (year, replay_batters, category, resolution, other_reason, n)
+  and `batter_conflict_overlap.csv`.
+- `skip_comparison.csv` and `skip_transitions.csv`: as comparison.csv and transitions.csv, with
+  before = `build_rows(..., normalize=False)`. `skip_recoveries.csv`: year, before, after,
+  recovered, marker, evidence, normalized, n.
+- `kunnari_review.csv`: invalid marker rows with a play-level `detail`.
 - `report.md` and `manifest.json`.
 
 ### 2. Audit legality (#4)
@@ -188,14 +226,20 @@ This step writes three folders:
 ### 6. Event experiments, outside the simulator (#6 → #7)
 
 ```powershell
-& $py -m pesisresearch.runner_outcomes --first 2021 --last 2026
-$outcomes = Join-Path (Latest RunnerOutcomes).FullName outcomes.parquet
+& $py -m pesisresearch.runner_outcomes --first 2021 --last 2026 --raw   # before: no normalization
+$out6raw = (Latest RunnerOutcomes).FullName
+& $py -m pesisresearch.runner_outcomes --first 2021 --last 2026         # normalized (default)
+$out6 = (Latest RunnerOutcomes).FullName; $outcomes = Join-Path $out6 outcomes.parquet
 & $py -m pesisresearch.joint_advance --export $outcomes --first 2023 --last 2026
 ```
 
+Run `--raw` first, so that `Latest RunnerOutcomes` is the normalized run.
+
 - `RunnerOutcomes_<stamp>/` contains `outcomes.parquet` (the records plus the link columns,
-  now with marker, kunnari, evidence, batters and labels), `confusion.csv`,
-  `opportunities.csv`, `exclusions.csv` and `multi.csv`.
+  now with marker, kunnari, evidence, batters, labels, skips and normalized), `confusion.csv`,
+  `opportunities.csv`, `exclusions.csv`, `multi.csv` and, in the normalized run only,
+  `skip_changes.csv` (year, origin, isolated, normalized, changed, resolution_raw, resolution,
+  reason_raw, reason, eligible_raw, eligible, n).
 - `JointAdvance_<stamp>/` contains `metrics.csv`, `calibration.csv`, `fits.csv`,
   `coverage.csv`, `effects.csv`, `skipped.csv`, `exclusions.csv` and `funnel.csv` (year,
   origin, step, sequential, overlapping, remaining).
@@ -227,9 +271,11 @@ for their schemas.
 ## Local diagnostics for the archive review
 
 Run these after steps 1–6. They read only the outputs above and the previous complete run of
-each label, which is the round-1 baseline (#1 at 4c2fa61, #6 at 53b3f4b). Check the baseline
-folder's `manifest.json` before using it. The numbers quoted are from the owner's earlier
-archive runs. They are what to compare against, not expected results.
+each label. For RunnerMovements that is the owner's previous archive run. For RunnerOutcomes it
+is now the `--raw` run of step 6, from the same code; set `$prev6` by hand to compare with an
+older archive run instead. Check the baseline folder's `manifest.json` before using it. The
+numbers quoted are from the owner's earlier archive runs. They are what to compare against, not
+expected results.
 
 ```powershell
 function Previous($label) {
@@ -271,12 +317,88 @@ Import-Csv "$moves/batter_conflict_summary.csv" | Sort-Object { [int]$_.n } -Des
 Import-Csv "$moves/batter_conflict_overlap.csv" | Format-Table
 ```
 
-The row count must equal the `batter_conflict` total in `reasons.csv` (7,681 in the earlier
-run, unless the inputs changed). These rows stay invalid. The categories (state_mismatch,
-skip, technical, announced, mixed, unknown) are shared indicators, not proven causes. Report
-the share in `skip` (the suspected appearance-numbering effect) and the `other_reason` column,
-which shows what each row would fail without the batter check. Nothing is recovered from this
-table until state, outs, runs and actor continuity reconcile for a well-defined subset.
+The table now holds the `batter_conflict` rows and the normalized rows. `resolution` is
+`conflict` (still batter_conflict; its count must equal the `batter_conflict` total in
+`reasons.csv`), `recovered` (valid after trimming the verified trailing skips) or
+`normalized_invalid` (trimmed, then rejected by another check). The categories
+(state_mismatch, skip, technical, announced, mixed, unknown) are shared indicators, not proven
+causes. `other_reason` shows what each row would fail without the batter check. The only
+recovery is the trailing-skip normalization below. The remaining conflicts stay excluded.
+
+### Trailing skips: raw vs normalized on common rows
+
+#1 and #6 drop verified trailing skip records before aggregation. These are pure `skip` records
+of a later batter, with that batter as the only actor, no run, no out, unchanged bases and an
+unbroken chain, after an active batter's last play. Every other check still runs. `normalize=False`
+(#1) and `--raw` (#6) are the before side, from the same code and inputs. Keep min_support 5,
+the #4/#3 conservation rules and the #7 eligibility rules unchanged for this comparison.
+
+```powershell
+$skip = "$research/RunnerSkipRaw_$stamp"; New-Item -ItemType Directory -Force $skip | Out-Null
+$rawrows = "$skip/rows.csv"   # no manifest.json: Latest and Previous ignore this folder
+& $py -c "import sys, pandas as pd; from bayespesissim.config import MODEL, REPLAY; from pesisresearch.movement_rows import build_rows; s = pd.read_parquet(MODEL / 'states.parquet'); p = pd.concat([pd.read_parquet(f) for f in sorted((REPLAY / 'plays').glob('202[1-6]*.parquet'))], ignore_index=True); build_rows(s, p, normalize=False).to_csv(sys.argv[1], index=False)" $rawrows
+```
+
+**#1 counts.** Before is `normalize=False`, after is the export.
+
+```powershell
+& $py -c "import pandas as pd, sys; c = pd.read_csv(sys.argv[1] + '/skip_comparison.csv'); print(c.pivot_table(index=['status', 'reason'], columns='year', values=['before', 'after'], aggfunc='sum', fill_value=0).to_string())" $moves
+& $py -c "import pandas as pd, sys; r = pd.read_csv(sys.argv[1] + '/skip_recoveries.csv'); print(r.groupby(['year', 'before', 'after', 'marker']).n.sum().to_string()); print('recovered', int(r[r.recovered].n.sum()), 'normalized', int(r[r.normalized].n.sum()))" $moves
+& $py -c "import pandas as pd, sys; d = pd.read_csv(sys.argv[1] + '/batter_conflicts.csv'); print(pd.crosstab([d.year, d.resolution], d.reason, margins=True).to_string())" $moves
+```
+
+**#1 common rows.** Rows valid in both exports are common, valid only after normalization are
+gained, valid only before are lost.
+
+```powershell
+& $py -c "import numpy as np, pandas as pd, sys; k = ['game_id', 'period', 'inning', 'turn', 'appearance']; s = ['src1', 'src2', 'src3', 'item']; a, b = pd.read_csv(sys.argv[1]), pd.read_csv(sys.argv[2]); z = b.merge(a, on=k, suffixes=('', '_raw'), validate='1:1'); z['status'] = np.select([z.valid & z.valid_raw, z.valid, z.valid_raw], ['common', 'gained', 'lost'], 'neither'); print(pd.crosstab(z.year, z.status, margins=True).to_string()); c = z[z.status.eq('common')]; print('common rows with another label:', int((c[s].to_numpy() != c[[x + '_raw' for x in s]].to_numpy()).any(axis=1).sum())); g = z[z.status.eq('gained')]; print(pd.crosstab(g.year, [g.kunnari, g.skips], margins=True).to_string())" $rawrows $rows
+```
+
+Expect lost = 0, common rows with another label = 0, and gained equal to the recovered count of
+`skip_recoveries.csv`. The owner's earlier estimate is about 7,537 recovered, 10
+`normalized_invalid` (8 conflicting_actors, 2 missing_actors) and 134 unknown groups left as
+`conflict`. Record the counts per year and per kunnari marker.
+
+**#3 support, raw vs normalized.** Same folds and min_support:
+
+```powershell
+& $py -m pesisresearch.movement_model $rawrows --out "$research/RunnerEstimateRaw_$stamp" --min-support 5 --years 2023 2024 2025 2026
+& $py -c "import pandas as pd, sys; a, b = (pd.read_csv(f + '/folds.csv') for f in sys.argv[1:]); k = ['year', 'method', 'base']; z = a.merge(b, on=k, suffixes=('_raw', '')); print(z[k + ['keys_raw', 'keys', 'eligible_raw', 'eligible', 'correct_raw', 'correct', 'wrong_raw', 'wrong']].to_string(index=False))" "$research/RunnerEstimateRaw_$stamp" "$research/RunnerEstimate_$stamp"
+```
+
+**#5 common units with matched seeds.**
+
+```powershell
+$chains = "$research/RunnerChainsSkips_$stamp"
+& $py -m pesisresearch.movement_chains $rows --before $rawrows --out $chains --seed 42 --min-support 5 --years 2023 2024 2025 2026 --seeds 42 43 44 45 46 47 48 49 50 51 --diagnose-draws row appearance
+& $py -c "import pandas as pd, sys; c = pd.read_csv(sys.argv[1] + '/compare.csv'); c = c[c.depth.astype(str).eq('all') & c.method.eq('sampled')]; print(c[['year', 'base', 'before_eligible', 'after_eligible', 'common', 'before_only', 'after_only', 'truth_changed', 'before_correct', 'after_correct', 'before_wrong', 'after_wrong']].to_string(index=False))" $chains
+& $py -c "import pandas as pd, sys; t = pd.read_csv(sys.argv[1] + '/seeds.csv'); print(t[t.seed.astype(str).eq('pooled') & t.year.astype(str).eq('all')].to_string(index=False)); c = pd.read_csv(sys.argv[1] + '/causes.csv'); print(c.groupby(['draws', 'transition', 'cause', 'root']).n.sum().to_string())" $chains
+```
+
+Coverage changes are `before_only` and `after_only` (before_only is expected to be 0).
+Correctness is compared on `common` units only. In `causes.csv`, `sample` must be 0. `desync`
+under `row` draws and none under `appearance` draws means the change in the row draws comes
+from the random stream, not the lookup. Seeds and draw schemes are for checking only.
+
+**#6 records and #7 eligibility.**
+
+```powershell
+& $py -c "import pandas as pd, sys; c = pd.read_csv(sys.argv[1]); print(c.groupby(['year', 'resolution_raw', 'resolution']).n.sum().to_string()); print(c.groupby(['origin', 'eligible_raw', 'eligible']).n.sum().to_string())" "$out6/skip_changes.csv"
+& $py -c "import pandas as pd, sys; k = ['game_id', 'period', 'inning', 'turn', 'appearance', 'origin']; a, b = (pd.read_parquet(f) for f in sys.argv[1:]); z = b.merge(a, on=k, suffixes=('', '_raw'), how='outer', indicator=True); print(z._merge.value_counts().to_string()); c = z[z._merge.eq('both')]; print(pd.crosstab([c.resolution_raw, c.quarantined_raw], [c.resolution, c.quarantined], margins=True).to_string()); n = c[~c.normalized]; print('records without trimmed skips whose label changed:', int((n.resolution != n.resolution_raw).sum()))" "$out6raw/outcomes.parquet" "$out6/outcomes.parquet"
+$joint6 = "$research/JointAdvanceSkips_$stamp"
+& $py -m pesisresearch.joint_advance --export "$out6/outcomes.parquet" --common-with "$out6raw/outcomes.parquet" --first 2023 --last 2026 --out $joint6
+& $py -c "import pandas as pd, sys; from pesisresearch.joint_advance import summary; s = pd.read_csv(sys.argv[1] + '/shifts.csv'); print(summary(s, ['year', 'status']).to_string(index=False)); print(summary(s, ['status', 'normalized', 'reason', 'detail']).to_string(index=False))" $joint6
+Get-Content "$joint6/report.md"
+```
+
+- Both runs have the same records (`both` only). Records without trimmed skips keep their
+  label (0 changed). Trimmed records leave `batter_changed` only when nothing else conflicts.
+- In `shifts.csv` the gained records should be normalized, and lost should be 0. Rates use the
+  eligible label (the prior label for lost records), and the unresolved and absent counts stay
+  in the denominators.
+- `design.csv` and the report pivot separate the training effect (columns: train = export or
+  other) from the evaluation effect (rows: test set). Do not restrict an evaluation to common
+  or retained rows: that selects on events observed after the forecast.
 
 ### Conservation disagreements and potential false exclusions
 
@@ -318,7 +440,7 @@ an accuracy gain. `flows.csv` gives the before × after outcome table.
 ### #6 → #7 schema compatibility and eligibility funnel
 
 ```powershell
-$out6 = (Latest RunnerOutcomes).FullName; $prev6 = Join-Path (Previous RunnerOutcomes).FullName outcomes.parquet
+$out6 = (Latest RunnerOutcomes).FullName; $prev6 = Join-Path (Previous RunnerOutcomes).FullName outcomes.parquet   # the --raw run
 & $py -c "import pandas as pd, sys; e = pd.read_csv(sys.argv[1]); print(e.pivot_table(index='why', columns='year', values='n', aggfunc='sum', fill_value=0).to_string()); o = pd.read_parquet(sys.argv[2]); print(o.resolution.value_counts().to_string()); print(pd.crosstab(o.evidence, o.resolution).to_string())" "$out6/exclusions.csv" "$out6/outcomes.parquet"
 $joint = (Latest JointAdvance).FullName
 & $py -c "import pandas as pd, sys; f = pd.read_csv(sys.argv[1]); s = f[f.sequential.notna()]; print(s.pivot_table(index='step', columns='year', values='sequential', aggfunc='sum', sort=False).to_string()); print(f[f.step.str.contains(':')].groupby('step').overlapping.sum().to_string())" "$joint/funnel.csv"
@@ -335,8 +457,9 @@ $joint = (Latest JointAdvance).FullName
 - In `funnel.csv`, the sequential steps sum to `total` for each year and origin. Compare `kept`
   with the 46,811 eligible rows of the earlier full run (the 532 rows were from a 15-game smoke
   test only). `evidence:unaligned` and `evidence:contradicted` show the kunnari disputes.
-- The two `--common-with` runs write `common.csv` and `transitions.csv`, so before and after are
-  scored on identical rows.
+- The two `--common-with` runs write `common.csv`, `transitions.csv`, `shifts.csv` and
+  `design.csv`, so before and after are scored on identical rows. With `$prev6` the `--raw`
+  run, they repeat the trailing-skip comparison above in both directions.
 - Event metrics (log loss, calibration) stay separate from match accuracy. Nothing from #6 or
   #7 enters the forecasts.
 
@@ -415,7 +538,9 @@ nothing is promoted from them.
    archive is reported by the conservation check above.
 2. #1 pairs `actions` with `actors` like `hitter.actors`. Replay writes one actor per event, so
    some real kunnari plays may not align and stay excluded as `kunnari_unverified`.
-3. `batter_conflict` rows (7,681 earlier) stay excluded. The diagnostics do not recover them.
+3. `batter_conflict` rows (7,681 earlier) stay excluded, except appearances whose extra
+   batter records are only verified trailing skips (#1 and #6, round 3). The integration check
+   proves the rule on synthetic data. The archive counts are pending.
 4. #4 can judge excluded rows only for run and out accounting, because #1 masks their sources.
 5. #7 screens unknown flag columns by name. A future flag with an unmatched name is ignored.
 6. `runner_memory` has no exporter for its OPPORTUNITIES and CONTEXT inputs.
@@ -430,8 +555,12 @@ Historical sign-off stays pending until the owner has run these on the archive.
       partitions: second_after, third_after, outs_before.
 - [ ] Annual reasons before and after reviewed. Only `kunnari` evidence rows become valid, and
       none leave `ok`. Accepted marker appearances are recorded against 107 of 1,452.
-- [ ] Batter conflicts: the row count matches `reasons.csv` (7,681 earlier). Category ×
-      other_reason reviewed. None recovered.
+- [ ] Batter conflicts: the `conflict` count matches `batter_conflict` in `reasons.csv`.
+      Category × other_reason × resolution reviewed.
+- [ ] Trailing skips, raw vs normalized: #1 recovered and normalized_invalid by year and
+      marker (about 7,537 and 10 expected), common rows lost 0 and unchanged; #3 folds; #5
+      common units with before_only 0 and `sample` 0 over 10 seeds and both draw schemes; #6
+      skip_changes and common records; #7 shifts (lost 0) and design.
 - [ ] #4 `--accepted`: impossible, exception, evidence-conflict and `valid_*` counts all 0.
 - [ ] #4 `--prefilter`: potential false exclusions listed by reason, marker and evidence.
 - [ ] #3 runs without a malformed abort, and `audit.csv` has no `malformed:*` (the 82 rows from
