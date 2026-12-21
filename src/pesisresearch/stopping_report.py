@@ -9,7 +9,7 @@ from .structure_report import summarize
 from .stopping import MODELS
 
 
-def history(a, games):
+def history(a, games, clinch_phases=(2,)):
     """Turn 0 opens, turn 1 replies. Only recorded paths are used here."""
     keys = ["game_id", "period"]
     a = a.copy()
@@ -21,7 +21,7 @@ def history(a, games):
     g = games.loc[opening.game_id]
     first = (g.rh1 - g.ra1).to_numpy()
     prior = np.where(opening.home, -first, first)
-    clinch = (opening.period == 1) & (g.phase.to_numpy() == 2) & (prior > 0)
+    clinch = (opening.period == 1) & g.phase.isin(clinch_phases).to_numpy() & (prior > 0)
     expected = (opening.lead > 0) | (clinch & (opening.lead == 0))
     endings = a.groupby(keys + ["inning", "turn"]).tail(1)
     rotation = a[a.end == "rotation_candidate"].groupby(keys + ["inning", "turn"])
