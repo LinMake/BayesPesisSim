@@ -25,14 +25,24 @@ def fixture(repeat=1):
     return pd.concat(frames, ignore_index=True)
 
 
-def rows(spec, year=2022, valid=True):
-    """spec: list of (s, item, sources, count)."""
+def rows(spec, year=2022, valid=True, **extra):
+    """spec: list of (s, item, sources, count). extra: constant evidence columns."""
     out = []
     for s, item, src, n in spec:
         for _ in range(n):
             out.append(dict(year=year, game_id=len(out), s=s, item=item, valid=valid))
-            out[-1].update(src1=src[0], src2=src[1], src3=src[2])
+            out[-1].update(src1=src[0], src2=src[1], src3=src[2], **extra)
     return pd.DataFrame(out)
+
+
+def verified(spec, year=2022):
+    return rows(spec, year, kunnari=1, marker=True, technical=False, evidence="kunnari")
+
+
+def plain(spec, year=2022, valid=True, evidence="none", technical=False):
+    marker = evidence != "none"
+    return rows(spec, year, valid, kunnari=0, marker=marker, technical=technical,
+                evidence=evidence)
 
 
 def same(a, b):
@@ -251,6 +261,177 @@ class ScoreTests(unittest.TestCase):
             self.assertEqual(
                 (Path(folder) / "folds.csv").read_text(), (again / "folds.csv").read_text()
             )
+
+
+class KunnariTests(unittest.TestCase):
+    """Shared evidence contract: a verified kunnari batter scores and stays on third."""
+
+    def test_reason(self):
+        legal = [(0, 29, (0, 0, 4)), (3, 62, (0, 0, 4)), (1, 54, (0, 0, 4))]
+        for s, item, src in legal:
+            self.assertEqual(reason(s, item, src, 1), "")
+            self.assertEqual(reason(s, item, src, 0), "unverified kunnari")
+            self.assertEqual(reason(s, item, src), "unverified kunnari")
+        # Runs exceed departures even allowing the kunnari.
+        self.assertEqual(reason(0, 54, (0, 0, 4), 1), "conservation")
+        self.assertEqual(reason(1, 79, (0, 0, 4), 1), "conservation")
+        # Kunnari evidence needs the batter on third, a run and a live play.
+        for s, item, src in [(0, 9, (4, 0, 0)), (0, 4, (0, 0, 4)), (0, 49, (0, 0, 0)),
+                             (0, 29, (0, 0, -1))]:
+            self.assertEqual(reason(s, item, src, 1), "kunnari")
+        for value in (2, -1, 0.5):
+            self.assertEqual(reason(0, 29, (0, 0, 4), value), "kunnari")
+        # Technical or multi-out anomaly: batter to first with an out and nobody departing.
+        self.assertEqual(reason(0, 9, (4, 0, 0)), "conservation")
+        self.assertEqual(reason(0, 17, (4, 0, 0)), "conservation")
+        # A departing runner makes the same technical out ordinary.
+        self.assertEqual(reason(1, 9, (4, 0, 0)), "")
+        # Ordinary checks are not waived by evidence.
+        self.assertEqual(reason(3, 62, (0, 0, 4), 1), "")
+        self.assertEqual(reason(5, 54, (0, 0, 4), 1), "")
+        self.assertEqual(reason(4, 29, (0, 0, 4), 0), "")
+        self.assertEqual(reason(4, 79, (0, 0, 4), 1), "conservation")
+        self.assertEqual(reason(0, 29, (0, 0, 4), 1), reason(0, 29, (0, 0, 4), True))
+
+    def test_same_tuple_different_evidence(self):
+        supported = verified([(0, 29, (0, 0, 4), 5)])
+        unsupported = plain([(0, 29, (0, 0, 4), 1)], evidence="unaligned")
+        frame = pd.concat([supported, unsupported], ignore_index=True)
+        status = audit(frame)
+        self.assertEqual(status.tolist(), ["complete"] * 5 + ["malformed:unverified kunnari"])
+        with self.assertRaises(ValueError):
+            fit_lookup(frame, 2023)
+        # The same disputed copy marked invalid by the export is excluded, not fatal.
+        frame.loc[5, "valid"] = False
+        self.assertEqual(audit(frame).iloc[5], "invalid")
+        sources, cdf = fit_lookup(frame, 2023)[(0, 29)]
+        self.assertEqual(sources.tolist(), [[0, 0, 4]])
+        self.assertEqual(sources.dtype, np.int8)
+        self.assertEqual(sources.shape, (1, 3))
+        self.assertEqual(cdf.dtype, np.float64)
+        self.assertEqual(cdf[-1], 1.0)
+        table = diagnostics(frame, 2023).set_index(["s", "item"])
+        self.assertEqual(
+            table.loc[(0, 29), ["train", "train_kunnari", "train_invalid", "train_evidence"]]
+            .tolist(), [5, 5, 1, 1])
+        self.assertEqual(table.loc[(0, 29), "status"], "supported")
+
+    def test_support_and_order(self):
+        frame = pd.concat(
+            [
+                verified([(0, 29, (0, 0, 4), 4)], year=2021),
+                verified([(3, 62, (0, 0, 4), 5), (1, 54, (0, 0, 4), 5)], year=2022),
+                verified([(0, 29, (0, 0, 4), 1)], year=2022),
+                plain([(3, 13, (4, 0, 2), 3), (3, 13, (4, 0, 1), 1), (0, 1, (4, 0, 0), 5)]),
+                plain([(0, 29, (0, 0, 4), 2)], valid=False, evidence="contradicted"),
+            ],
+            ignore_index=True,
+        )
+        lookup = fit_lookup(frame, 2023)
+        self.assertEqual(set(lookup), {(0, 29), (3, 62), (1, 54), (0, 1)})
+        for key in [(0, 29), (3, 62), (1, 54)]:
+            sources, cdf = lookup[key]
+            self.assertEqual(sources.tolist(), [[0, 0, 4]])
+            self.assertEqual(
+                (sources.dtype, sources.shape, cdf.dtype), (np.int8, (1, 3), np.float64)
+            )
+            self.assertEqual(cdf.tolist(), [1.0])
+        # Ordinary transitions are unchanged by the kunnari rows and columns.
+        bare = frame.drop(columns=["kunnari", "marker", "technical", "evidence"])
+        ordinary = bare[~bare.s.isin([0, 3, 1]) | bare.item.isin([1, 13])]
+        reference = fit_lookup(ordinary, 2023)
+        self.assertTrue(same(reference, {k: lookup[k] for k in reference}))
+        self.assertEqual(fit_lookup(frame, 2022), {})
+        # 2021 alone leaves (0, 29) sparse because of support, not evidence.
+        table = diagnostics(frame, 2022).set_index(["s", "item"])
+        self.assertEqual(table.loc[(0, 29), "status"], "sparse")
+        self.assertEqual(table.loc[(0, 29), "train_evidence"], 0)
+        table = diagnostics(frame, 2023).set_index(["s", "item"])
+        self.assertEqual(table.loc[(0, 29), ["train", "train_evidence"]].tolist(), [5, 2])
+
+    def test_future_evidence_ignored(self):
+        past = pd.concat(
+            [
+                verified([(0, 29, (0, 0, 4), 3), (3, 62, (0, 0, 4), 5)], year=2023),
+                verified([(0, 29, (0, 0, 4), 3)], year=2024),
+                plain([(0, 1, (4, 0, 0), 5)], year=2024),
+            ],
+            ignore_index=True,
+        )
+        later = verified([(0, 29, (0, 0, 4), 6), (1, 54, (0, 0, 4), 6)], year=2025)
+        frame = pd.concat([past, later], ignore_index=True)
+        lookup = fit_lookup(frame, 2025)
+        self.assertEqual(set(lookup), {(0, 29), (3, 62), (0, 1)})
+        changed = frame.copy()
+        future = changed.year >= 2025
+        changed.loc[future, "kunnari"] = 7
+        changed.loc[future, "evidence"] = "contradicted"
+        changed.loc[future, "src3"] = 9
+        changed.loc[future, "item"] = 4
+        self.assertTrue(same(lookup, fit_lookup(changed, 2025)))
+        self.assertTrue(same(lookup, fit_lookup(past, 2025)))
+        self.assertIn((1, 54), fit_lookup(frame, 2026))
+        with self.assertRaises(ValueError):
+            fit_lookup(changed, 2026)
+
+    def test_malformed_evidence(self):
+        anomaly = [(0, 9, (4, 0, 0), 1)]
+        cases = [
+            (plain(anomaly), "malformed:conservation"),
+            (plain(anomaly, technical=True), "malformed:conservation"),
+            (rows(anomaly, kunnari=1, evidence="kunnari"), "malformed:kunnari"),
+            (rows([(0, 29, (0, 0, 4), 1)], kunnari=2), "malformed:kunnari"),
+            (rows([(0, 29, (0, 0, 4), 1)], kunnari=1, evidence="unaligned"), "malformed:kunnari"),
+            (rows([(0, 1, (4, 0, 0), 1)], kunnari=0, evidence="kunnari"), "malformed:kunnari"),
+            (rows([(0, 29, (0, 0, 4), 1)]), "malformed:unverified kunnari"),
+        ]
+        for frame, expected in cases:
+            self.assertEqual(audit(frame).tolist(), [expected])
+            with self.assertRaises(ValueError):
+                fit_lookup(frame, 2023)
+        # Missing column means no evidence; a missing value in a valid row is an error.
+        self.assertEqual(audit(rows([(0, 29, (0, 0, 4), 1)], kunnari=1)).tolist(), ["complete"])
+        with self.assertRaises(ValueError):
+            audit(rows([(0, 29, (0, 0, 4), 1)], kunnari=np.nan))
+        # Invalid rows are never inspected.
+        self.assertEqual(audit(rows(anomaly, valid=False, kunnari=np.nan)).tolist(), ["invalid"])
+
+    def test_cli_audit_by_evidence(self):
+        frame = pd.concat(
+            [
+                verified([(0, 29, (0, 0, 4), 5)], year=2022),
+                plain([(0, 1, (4, 0, 0), 5)], year=2022),
+                plain([(0, 29, (0, 0, 4), 2)], year=2022, valid=False, evidence="unaligned"),
+                plain([(0, 9, (4, 0, 0), 1)], year=2022, valid=False, technical=True),
+                verified([(0, 29, (0, 0, 4), 1)], year=2023),
+            ],
+            ignore_index=True,
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rows.csv"
+            frame.to_csv(path, index=False)
+            with contextlib.redirect_stdout(io.StringIO()):
+                main([str(path), "--out", folder, "--years", "2023"])
+            table = pd.read_csv(Path(folder) / "audit.csv")
+            columns = ["year", "status", "evidence", "technical", "rows"]
+            self.assertEqual(list(table.columns), columns)
+            got = {tuple(r[:4]): r[4] for r in table.itertuples(index=False)}
+            self.assertEqual(got, {
+                (2022, "complete", "kunnari", False): 5,
+                (2022, "complete", "none", False): 5,
+                (2022, "invalid", "none", True): 1,
+                (2022, "invalid", "unaligned", False): 2,
+                (2023, "complete", "kunnari", False): 1,
+            })
+            folds = pd.read_csv(Path(folder) / "folds.csv")
+            self.assertTrue((folds["keys"] == 2).all())
+            support = pd.read_csv(Path(folder) / "transitions.csv").set_index(["s", "item"])
+            self.assertEqual(support.loc[(0, 29), ["train_kunnari", "train_evidence", "test"]]
+                             .tolist(), [5, 2, 1])
+            frame.loc[len(frame) - 1, "kunnari"] = 0
+            frame.to_csv(path, index=False)
+            with self.assertRaises(ValueError):
+                main([str(path), "--out", folder, "--years", "2023"])
 
 
 if __name__ == "__main__":

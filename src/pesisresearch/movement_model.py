@@ -7,6 +7,10 @@ destination base 1-3 the source code is 0 empty, 1-3 the pre-play base, 4 the ba
 the forecast year. A key needs MIN_SUPPORT such rows, otherwise it is left out and the engine
 keeps the conservative conditional.next_owners fallback. There is no smoothing: only observed
 legal assignments receive mass.
+
+A verified kunnari (optional int column `kunnari`, 0 or 1, missing column => 0) lets the batter
+score and stay on third, so that run needs no departed participant. Evidence is checked per
+row before any deduplication and never enters the (s, item) key.
 """
 from argparse import ArgumentParser
 from pathlib import Path
@@ -17,13 +21,18 @@ MIN_SUPPORT = 5
 YEARS = (2023, 2024, 2025, 2026)
 SOURCES = ["src1", "src2", "src3"]
 COLUMNS = ["year", "game_id", "s", "item", *SOURCES, "valid"]
+DISPUTED = ("unaligned", "contradicted")
 EVALUATION = "oracle pre-play identities, one appearance at a time (not whole-half tracking)"
 
 
-def reason(s, item, sources):
+def reason(s, item, sources, kunnari=0):
     """Return why a labelled transition is impossible, or an empty string.
 
     Unresolved sources (-1) must sit on an occupied destination and are otherwise unchecked.
+    kunnari is the number of verified batter kunnari runs (0 or 1). It is allowed only on a
+    non-terminal play with the batter on third (src3 == 4) and runs >= 1, where the batter is
+    a survivor who also scored. Accounting: survivors + runs + added outs <= participants +
+    kunnari. A row failing only for want of that evidence is "unverified kunnari".
     """
     s, item = int(s), int(item)
     codes = [int(c) for c in sources]
@@ -31,7 +40,13 @@ def reason(s, item, sources):
         return "state"
     if any(c < -1 or c > 4 for c in codes):
         return "code"
+    if kunnari not in (0, 1):
+        return "kunnari"
+    kunnari = int(kunnari)
     mask, t, runs = s % 8, item % 25, item // 25
+    batter_scores = t != 24 and codes[2] == 4 and runs >= 1
+    if kunnari and not batter_scores:
+        return "kunnari"
     participants = 1 + bin(mask).count("1")
     if t == 24:
         if any(codes):
@@ -53,32 +68,63 @@ def reason(s, item, sources):
     rank = [0 if c == 4 else c for c in codes if c > 0]
     if rank != sorted(rank):
         return "passing"
-    if bin(t & 7).count("1") + runs + t // 8 - s // 8 > participants:
-        return "conservation"
+    excess = bin(t & 7).count("1") + runs + t // 8 - s // 8 - participants
+    if excess > kunnari:
+        return "unverified kunnari" if excess == 1 and batter_scores else "conservation"
     return ""
 
 
+def kunnari_runs(rows):
+    """Verified kunnari count per row as float (NaN kept). Missing column => 0."""
+    if "kunnari" not in rows.columns:
+        return pd.Series(0.0, index=rows.index)
+    return rows.kunnari.astype(np.float64)
+
+
+def evidence(rows):
+    """Evidence label per row: the `evidence` column, else kunnari/none from `kunnari`."""
+    if "evidence" in rows.columns:
+        return rows.evidence.fillna("none").astype(str)
+    return pd.Series(np.where(kunnari_runs(rows).eq(1), "kunnari", "none"), index=rows.index)
+
+
 def audit(rows):
-    """Label each row: invalid, unresolved, malformed:<reason> or complete."""
+    """Label each row: invalid, unresolved, malformed:<reason> or complete.
+
+    Each valid row is checked with its own kunnari evidence before identical labels are
+    pooled. When the `evidence` column exists, kunnari == 1 must coincide with
+    evidence == "kunnari", otherwise the row is malformed:kunnari.
+    """
     missing = set(COLUMNS) - set(rows.columns)
     if missing:
         raise ValueError(f"Missing columns {sorted(missing)}")
     valid = rows.valid.astype(bool).to_numpy()
     keys = rows[["s", "item", *SOURCES]][valid]
-    if keys.isna().any(axis=None):
+    counted = kunnari_runs(rows)[valid]
+    if keys.isna().any(axis=None) or counted.isna().any():
         raise ValueError("Missing labels in valid rows")
+    agree = np.ones(len(keys), bool)
+    if "evidence" in rows.columns:
+        agree = (evidence(rows)[valid].eq("kunnari") == counted.eq(1)).to_numpy()
     labels = list(keys.astype(np.int64).itertuples(index=False, name=None))
-    why = {k: reason(k[0], k[1], k[2:]) for k in set(labels)}
+    checked = list(zip(labels, counted.tolist(), agree.tolist()))
+    why = {
+        c: reason(c[0][0], c[0][1], c[0][2:], c[1]) if c[2] else "kunnari" for c in set(checked)
+    }
     status = np.full(len(rows), "invalid", dtype=object)
     status[valid] = [
-        f"malformed:{why[k]}" if why[k] else ("unresolved" if -1 in k[2:] else "complete")
-        for k in labels
+        f"malformed:{why[c]}" if why[c] else ("unresolved" if -1 in c[0][2:] else "complete")
+        for c in checked
     ]
     return pd.Series(status, index=rows.index)
 
 
 def training(rows, year):
-    """Valid complete rows strictly before year. Malformed valid training rows raise."""
+    """Valid complete rows strictly before year. Malformed valid training rows raise.
+
+    Rows are audited one by one with their own evidence; callers group the result by
+    (s, item, src1..src3) only afterwards.
+    """
     past = rows[rows.year < year]
     status = audit(past)
     bad = status.str.startswith("malformed")
@@ -114,9 +160,16 @@ def diagnostics(rows, year, min_support=MIN_SUPPORT):
     """Training and held-out support for every key that occurs in any row.
 
     Status is supported, sparse (fewer than min_support complete training rows) or unseen.
+    Under-support is separate from evidence: train_kunnari counts complete training rows with
+    a verified kunnari, train_evidence invalid training rows whose evidence is unaligned or
+    contradicted.
     """
     status = audit(rows)
-    frame = rows[["year", "s", "item"]].assign(status=status.to_numpy())
+    frame = rows[["year", "s", "item"]].assign(
+        status=status.to_numpy(),
+        kunnari=kunnari_runs(rows).eq(1).to_numpy(),
+        disputed=evidence(rows).isin(DISPUTED).to_numpy(),
+    )
     past = frame[frame.year < year]
     future = frame[(frame.year == year) & frame.status.eq("complete")]
     keys = ["s", "item"]
@@ -128,6 +181,10 @@ def diagnostics(rows, year, min_support=MIN_SUPPORT):
     table["assignments"] = counted.reindex(table.index, fill_value=0)
     table = table.rename(columns=dict(complete="train", unresolved="train_unresolved"))
     table = table.rename(columns=dict(invalid="train_invalid"))
+    complete = past[past.status.eq("complete")].groupby(keys).kunnari.sum()
+    table["train_kunnari"] = complete.reindex(table.index, fill_value=0)
+    disputed = past[past.status.eq("invalid")].groupby(keys).disputed.sum()
+    table["train_evidence"] = disputed.reindex(table.index, fill_value=0)
     every = frame[keys].drop_duplicates().set_index(keys).index
     table = table.reindex(every.union(table.index), fill_value=0).fillna(0).astype(np.int64)
     table["test"] = future.groupby(keys).size().reindex(table.index, fill_value=0)
@@ -299,7 +356,9 @@ def main(argv=None):
     folds = pd.concat([evaluate(rows, y, args.min_support) for y in args.years])
     folds = folds.assign(evaluation=EVALUATION)
     support = pd.concat([diagnostics(rows, y, args.min_support) for y in args.years])
-    audit_counts = rows.assign(status=status).groupby(["year", "status"]).size()
+    technical = rows.technical.fillna(False).astype(bool) if "technical" in rows else False
+    labelled = rows.assign(status=status, evidence=evidence(rows), technical=technical)
+    audit_counts = labelled.groupby(["year", "status", "evidence", "technical"]).size()
     folds.to_csv(out / "folds.csv", index=False)
     support.to_csv(out / "transitions.csv", index=False)
     audit_counts.rename("rows").reset_index().to_csv(out / "audit.csv", index=False)
