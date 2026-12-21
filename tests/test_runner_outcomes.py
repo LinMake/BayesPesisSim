@@ -2,7 +2,9 @@
 import unittest
 import numpy as np
 import pandas as pd
-from pesisresearch.runner_outcomes import KEYS, PLAYS, RECORD, compare, link, outcomes, pairs, proxy
+from pesisresearch.runner_outcomes import (
+    KEYS, PLAYS, RECORD, compare, link, outcomes, pairs, proxy, skip_changes, trailing_skips,
+)
 
 
 def play(seq, before, after, actions="", actors="", outs=0, made=0, runs=0, batter=9, app=1):
@@ -239,6 +241,154 @@ class RunnerOutcomeTests(unittest.TestCase):
         self.assertEqual(o.n.sum(), len(rec))
         self.assertTrue(rec.evidence.eq("none").all())
         self.assertFalse(rec.marker.any())
+
+
+def skip(seq, snap, batter, outs=0, **kw):
+    """A pure skip record of a later batter: state-neutral, actor = the skipped player."""
+    args = dict(actions="skip", actors=str(batter), outs=outs, batter=batter) | kw
+    return play(seq, snap, snap, **args)
+
+
+# Otherwise identical appearances: (name, plays of the original batter 9, expected fate of the
+# runner on `origin`). Each ends in the snapshot `end` with `outs` outs.
+CASES = [
+    ("out", [play(1, (5, N, N), (9, N, N), "paloi", "5", made=1)], 1, "out", (9, N, N), 1),
+    ("wound", [play(1, (5, N, N), (N, N, N), "haavoittui", "5")], 1, "wound", (N, N, N), 0),
+    ("hold", [play(1, (N, 6, N), (9, 6, N), "eteni", "9")], 2, "hold", (9, 6, N), 0),
+    ("advance", [play(1, (5, N, N), (9, 5, N), "eteni", "5")], 1, "advance", (9, 5, N), 0),
+    ("score", [play(1, (N, N, 7), (9, N, N), "eteni", "7", runs=1)], 3, "score", (9, N, N), 0),
+]
+LABEL = ["resolution", "attempt", "dest", "reason", "labels", "quarantined", "third_out"]
+LABEL += ["batters", "batter", "isolated", "start_mask", "unaligned"]
+
+
+class TrailingSkipTests(unittest.TestCase):
+    def test_one_skipped_batter(self):
+        p = frame(play(1, (5, N, N), (9, N, N), "paloi", "5", made=1), skip(2, (9, N, N), 8, 1))
+        self.assertEqual(list(trailing_skips(p)), [False, True])
+        x = fate(outcomes(p), 1)
+        self.assertEqual((x.resolution, x.skips, x.normalized, x.batters), ("out", 1, True, 1))
+        x = fate(outcomes(p, normalize=False), 1)
+        self.assertEqual((x.reason, x.skips, x.normalized), ("batter_changed", 0, False))
+
+    def test_multiple_skipped_batters(self):
+        p = frame(
+            play(1, (5, N, N), (9, N, N), "paloi", "5", made=1),
+            skip(2, (9, N, N), 8, 1),
+            skip(3, (9, N, N), 7, 1),
+            skip(4, (9, N, N), 7, 1),
+        )
+        self.assertEqual(list(trailing_skips(p)), [False, True, True, True])
+        self.assertEqual(fate(outcomes(p), 1).skips, 3)
+
+    def test_identical_labels_with_and_without_skips(self):
+        for name, rows, origin, want, end, outs in CASES:
+            base = outcomes(frame(*rows))
+            for later in ([8], [8, 7], [8, 7, 6]):
+                with self.subTest(name=name, later=later):
+                    extra = [skip(10 + i, end, b, outs) for i, b in enumerate(later)]
+                    norm = outcomes(frame(*rows, *extra))
+                    self.assertEqual(fate(base, origin).resolution, want)
+                    self.assertEqual(
+                        fate(norm, origin)[LABEL].tolist(), fate(base, origin)[LABEL].tolist()
+                    )
+                    self.assertEqual(fate(norm, origin).skips, len(later))
+                    raw = fate(outcomes(frame(*rows, *extra), normalize=False), origin)
+                    self.assertEqual((raw.resolution, raw.reason), ("unresolved", "batter_changed"))
+
+    def assertNotNormalized(self, p):
+        self.assertFalse(trailing_skips(p).any())
+        r = outcomes(p)
+        self.assertFalse(r.normalized.any())
+        self.assertTrue(r.skips.eq(0).all())
+        pd.testing.assert_frame_equal(r, outcomes(p, normalize=False))
+        return r
+
+    def test_return_to_original_batter(self):
+        p = frame(
+            play(1, (5, N, N), (5, N, N), "laiton", ""),
+            skip(2, (5, N, N), 8),
+            play(3, (5, N, N), (9, N, N), "paloi", "5", made=1),
+        )
+        self.assertEqual(fate(self.assertNotNormalized(p), 1).reason, "batter_changed")
+        # A return between two skips is not a trailing suffix either.
+        p = frame(
+            play(1, (5, N, N), (5, N, N), "laiton", ""),
+            skip(2, (5, N, N), 8),
+            play(3, (5, N, N), (5, N, N), "laiton", ""),
+            skip(4, (5, N, N), 8),
+        )
+        self.assertNotNormalized(p)
+
+    def test_live_action_by_later_batter(self):
+        p = frame(
+            play(1, (5, N, N), (5, N, N), "laiton", ""),
+            play(2, (5, N, N), (8, 5, N), "eteni", "5", batter=8),
+            skip(3, (8, 5, N), 8),
+        )
+        self.assertEqual(fate(self.assertNotNormalized(p), 1).reason, "batter_changed")
+        # A skip with an extra label is live too.
+        p = frame(
+            play(1, (5, N, N), (9, N, N), "paloi", "5", made=1),
+            skip(2, (9, N, N), 8, 1, actions="laiton|skip"),
+        )
+        self.assertNotNormalized(p)
+
+    def test_state_change_not_normalized(self):
+        first = play(1, (5, N, N), (9, N, N), "paloi", "5", made=1)
+        for extra in (
+            skip(2, (9, N, N), 8, 1, runs=1),
+            skip(2, (9, N, N), 8, 1, made=1),
+            play(2, (9, N, N), (N, 9, N), "skip", "8", outs=1, batter=8),
+            skip(2, (N, 9, N), 8, 1),  # breaks the chain from the previous after snapshot
+        ):
+            with self.subTest(extra=extra):
+                self.assertNotNormalized(frame(first, extra))
+
+    def test_wrong_actor_not_normalized(self):
+        first = play(1, (5, N, N), (9, N, N), "paloi", "5", made=1)
+        for actors in ("7", "", "8,8", "9"):
+            with self.subTest(actors=actors):
+                self.assertNotNormalized(frame(first, skip(2, (9, N, N), 8, 1, actors=actors)))
+
+    def test_all_skips_without_original(self):
+        self.assertNotNormalized(frame(skip(1, (5, N, N), 8), skip(2, (5, N, N), 8)))
+        p = frame(skip(1, (5, N, N), 8), skip(2, (5, N, N), 7))
+        self.assertEqual(fate(self.assertNotNormalized(p), 1).reason, "batter_changed")
+        # A null batter is neither the original nor a later batter.
+        p = frame(play(1, (5, N, N), (9, N, N), "paloi", "5", made=1), skip(2, (9, N, N), N, 1))
+        self.assertNotNormalized(p)
+
+    def test_alignment_order_and_input_untouched(self):
+        rows = [
+            skip(3, (9, N, N), 8, 1),
+            play(1, (5, N, N), (9, N, N), "paloi", "5", made=1),
+            play(2, (5, N, N), (5, N, N), "laiton", "", app=2),
+        ]
+        p = frame(*rows)
+        p.index = [30, 10, 20]
+        before = p.copy()
+        m = trailing_skips(p)
+        self.assertEqual(m.to_dict(), {30: True, 10: False, 20: False})
+        outcomes(p)
+        pd.testing.assert_frame_equal(p, before)
+
+    def test_skip_changes(self):
+        p = frame(
+            play(1, (5, N, N), (9, N, N), "paloi", "5", made=1),
+            skip(2, (9, N, N), 8, 1),
+            play(3, (N, 6, N), (9, 6, N), "eteni", "9", app=2),
+            play(4, (5, N, N), (5, N, N), "laiton", "", app=3),
+            skip(5, (5, N, N), 8, app=3),
+            play(6, (5, N, N), (9, N, N), "paloi", "5", made=1, app=3),
+        )
+        t = skip_changes(outcomes(p, normalize=False), outcomes(p))
+        self.assertEqual(t.n.sum(), 1)
+        x = t.iloc[0]
+        got = (x.resolution_raw, x.reason_raw, x.resolution, x.eligible_raw, x.eligible)
+        self.assertEqual(got, ("unresolved", "batter_changed", "out", False, True))
+        self.assertTrue(x.changed and x.normalized)
+        self.assertEqual(x.origin, 1)
 
 
 if __name__ == "__main__":

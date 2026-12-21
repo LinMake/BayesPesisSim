@@ -5,7 +5,10 @@ origin. The starting runner is the opening snapshot's occupant, as in matchups.e
 
 Replay vocabulary (bayespesissim.reconstruction.replay writes one name per feed event to
 `actions` and the first listed person of each non-announcement event to `actors`):
-  * NO_ACTOR: "laiton" (foul), "skip" and "technical" carry no actor (hitter.actors).
+  * NO_ACTOR: "laiton" (foul), "skip" and "technical" are dropped from the labels before
+    alignment (hitter.actors). That does not mean they never have an actor: archive "skip"
+    rows carry the skipped player's ID, so such a row cannot be aligned (unaligned=True) and
+    gives no label. A skip is never a runner movement.
   * out: a name starting with "paloi" (replay.play `removed`, replay text_outs).
     "paloi kärpäsenä" is a pickoff (opportunity.labels, audit.compare): an out, but not an
     advance attempt.
@@ -23,6 +26,12 @@ kunnari reserves one of the play's runs for the batter before any starting runne
 A marker that cannot be aligned or is contradicted never lets a departing runner take that run.
 A batter ID that changes between plays of one appearance makes every attribution ambiguous:
 all its records are quarantined with reason batter_changed instead of guessing.
+
+Active-play normalization (shared with #1, see trailing_skips): the replay files a skipped
+batter's record under the previous appearance key. Only a verified, state-neutral trailing
+suffix of such skip plays is left out of the active portion before batter-change detection and
+actor attribution; every other check still runs. The input frame is not changed. Records carry
+`skips` (trimmed plays) and `normalized`. outcomes(plays, normalize=False) is the raw behaviour.
 """
 from argparse import ArgumentParser
 import numpy as np
@@ -46,7 +55,7 @@ PLAYS = (
 )
 RECORD = KEYS + ["sequence", "batter", "outs_start", "start_mask", "isolated", "origin", "runner"]
 RECORD += ["resolution", "attempt", "dest", "reason", "labels", "quarantined", "third_out"]
-RECORD += ["unaligned", "marker", "kunnari", "evidence", "batters"]
+RECORD += ["unaligned", "marker", "kunnari", "evidence", "batters", "skips", "normalized"]
 # Shared with the #1 export, worst first: absent evidence, contradicted, verified, no marker.
 EVIDENCE = ["unaligned", "contradicted", "kunnari", "none"]
 # Reasons that quarantine a record (conflicting rather than missing evidence).
@@ -235,12 +244,67 @@ def resolve(group):
     return out
 
 
-def outcomes(plays):
-    """One record per initially occupied base. Plays need the PLAYS columns."""
+def same(a, b):
+    """Null-equal elementwise comparison of two snapshot columns."""
+    return (a.isna() & b.isna()) | (a == b)
+
+
+def trailing_skips(plays):
+    """Boolean Series aligned to plays.index: True marks a verified trailing skip play.
+
+    Groups are HALF + appearance in `sequence` order and `original` is the group's first
+    non-null batter. The candidate suffix starts at the first play with a non-null batter other
+    than `original` and runs to the end of the group. It is marked only if every play in it
+    is a later batter's (not `original`, not null) pure skip: actions exactly ["skip"], actors
+    exactly that batter's own ID, runs_added == outs_added == 0, outs_after == outs_before,
+    identical before and after snapshots and a before snapshot equal to the previous play's
+    after snapshot. All or nothing per group: a return of `original`, a live action, a state
+    change, a wrong actor or a group without an `original` play other than a pure skip (an
+    all-skip group) marks nothing.
+    """
+    p = plays.reset_index(drop=True)
+    gid = p.groupby(KEYS, sort=False, dropna=False).ngroup()
+    order = np.lexsort((p.sequence.to_numpy(), gid.to_numpy()))
+    p, gid = p.iloc[order], gid.iloc[order]
+    batter = p.batter.astype("float64")
+    original = batter.groupby(gid).transform("first")
+    later = batter.notna() & original.notna() & batter.ne(original)
+    candidate = later.astype(int).groupby(gid).cummax().astype(bool)
+    own = batter.map(lambda b: "" if pd.isna(b) else str(int(b)))
+    pure = p.actions.map(lambda a: [x for x in str(a).split("|") if x] == ["skip"])
+    # The active portion needs a real play of `original`: an all-skip group is not trimmed.
+    active = (batter.eq(original) & ~pure).groupby(gid).transform("any")
+    ok = later & pure & active
+    ok &= pd.Series(
+        [pd.notna(a) and str(a).split(",") == [o] for a, o in zip(p.actors, own)], p.index
+    )
+    ok &= p.runs_added.eq(0) & p.outs_added.eq(0)
+    if "outs_before" in p and "outs_after" in p:
+        ok &= p.outs_after.eq(p.outs_before)
+    for b in BASES:
+        before, after = p[b + "_before"].astype("float64"), p[b + "_after"].astype("float64")
+        ok &= same(before, after) & same(before, after.groupby(gid).shift())
+    bad = (candidate & ~ok).groupby(gid).transform("any")
+    marked = (candidate & ~bad).to_numpy()
+    out = np.zeros(len(p), bool)
+    out[order] = marked
+    return pd.Series(out, index=plays.index)
+
+
+def outcomes(plays, normalize=True):
+    """One record per initially occupied base. Plays need the PLAYS columns.
+
+    With normalize (default) verified trailing skips (trailing_skips) are left out of the active
+    portion; `skips` counts them per appearance. normalize=False is the raw behaviour, with
+    skips=0 everywhere. The input frame is never changed.
+    """
+    marks = trailing_skips(plays).to_numpy() if normalize else np.zeros(len(plays), bool)
+    trimmed = plays[marks].groupby(KEYS).size()
     records = []
-    for key, group in plays.groupby(KEYS, sort=True):
+    for key, group in plays[~marks].groupby(KEYS, sort=True):
         first = group.sort_values("sequence").iloc[0]
         mask = sum(1 << j for j, b in enumerate(BASES) if pd.notna(first[b + "_before"]))
+        skips = int(trimmed.get(key, 0))
         for r in resolve(group):
             records.append(
                 dict(
@@ -251,11 +315,53 @@ def outcomes(plays):
                     start_mask=mask,
                     isolated=mask in (1, 2, 4),
                     **r,
+                    skips=skips,
+                    normalized=skips > 0,
                 )
             )
     frame = pd.DataFrame(records, columns=RECORD)
     types = {"runner": "Int64", "batter": "Int64", "kunnari": "int8", "batters": "int8"}
-    return frame.astype(types | {"marker": bool})
+    return frame.astype(types | {"marker": bool, "skips": "int8", "normalized": bool})
+
+
+LABELS = ["advance", "score", "out", "wound"]
+
+
+def eligible(records):
+    """Label-eligible like the #7 adapter's first checks: linked, usable, isolated,
+    unquarantined advance/score/out/wound. Missing link columns count as satisfied."""
+    ok = records.isolated.astype(bool) & ~records.quarantined.astype(bool)
+    for c in ("linked", "usable"):
+        if c in records:
+            ok &= records[c].fillna(False).astype(bool)
+    return ok & records.resolution.isin(LABELS)
+
+
+def skip_changes(raw, normalized):
+    """Records whose verdict changed between outcomes(normalize=False) and the default run.
+
+    Both frames come from re-running the labelling (optionally link()ed). Returns counts by
+    year, origin, isolated, raw/normalized resolution, reason and eligibility, for every record
+    that was normalized or whose resolution, attempt, dest, reason or quarantine changed.
+    `changed` separates verdict changes from normalized records that kept their verdict.
+    """
+    cols = ["resolution", "attempt", "dest", "reason", "quarantined", "eligible"]
+    keys = KEYS + ["origin"]
+    a = raw.assign(eligible=eligible(raw))
+    b = normalized.assign(eligible=eligible(normalized))
+    if "year" not in b:
+        b["year"] = np.nan
+    z = a[keys + cols].merge(
+        b[keys + ["year", "isolated", "skips", "normalized"] + cols],
+        on=keys, how="outer", suffixes=("_raw", ""), validate="1:1", indicator=True,
+    )
+    z["changed"] = z._merge.ne("both") | np.logical_or.reduce(
+        [z[c + "_raw"].astype(str).ne(z[c].astype(str)) for c in cols]
+    )
+    z = z[z.changed | z.normalized.fillna(False).astype(bool)]
+    by = ["year", "origin", "isolated", "normalized", "changed"]
+    by += [c + s for c in ["resolution", "reason", "eligible"] for s in ("_raw", "")]
+    return z.groupby(by, dropna=False).size().rename("n").reset_index()
 
 
 def link(records, states):
@@ -343,6 +449,9 @@ def main():
     parser = ArgumentParser()
     parser.add_argument("--first", type=int, default=2021)
     parser.add_argument("--last", type=int, default=2026)
+    parser.add_argument(
+        "--raw", action="store_true", help="disable trailing-skip normalization (before run)"
+    )
     args = parser.parse_args()
     from bayespesissim.config import REPLAY
     from .common import Snapshot
@@ -361,14 +470,18 @@ def main():
         ignore_index=True,
     )
     plays = plays[plays.game_id.isin(data.game_id) & (plays.period < 2)]
-    records = link(outcomes(plays), data)
+    records = link(outcomes(plays, normalize=not args.raw), data)
     records.to_parquet(out.folder / "outcomes.parquet", index=False)
     tables = compare(records, examples(data, out))
+    if not args.raw:
+        tables["skip_changes"] = skip_changes(link(outcomes(plays, normalize=False), data), records)
     for name, frame in tables.items():
         out.write(name, frame)
     counts = records.groupby(["origin", "resolution"]).size().unstack(fill_value=0)
+    mode = "raw (no normalization)" if args.raw else "trailing skips normalized"
     out.finish(
-        "# Runner outcomes by actor\n\n"
+        f"# Runner outcomes by actor\n\nMode: {mode}. Normalized records: "
+        f"{int(records.normalized.sum())}.\n\n"
         + counts.to_string()
         + "\n\nTraining labels only. Quarantined rows carry conflicting evidence.\n"
     )

@@ -97,6 +97,52 @@ is set to unresolved with reason batter_changed and quarantined, whatever its la
 record's `batter` stays the first play's ID. Priority: batter_changed, then duplicate_runner,
 then the per-runner reasons.
 
+### Trailing-skip normalization (round 3, shared with #1)
+
+The replay files a skipped batter's record under the previous appearance key, so a skip of a
+later batter used to look like a live batter change (batter_changed). `trailing_skips(plays)`
+returns a boolean Series aligned to `plays.index` (True = verified trailing skip). It is the
+same function, signature and semantics as in #1 (no cross-branch import):
+
+* Group by HALF + appearance, order by `sequence`; `original` is the first non-null `batter`.
+* The candidate suffix starts at the first play whose non-null batter is not `original` and
+  runs to the end of the group. Every play in it must be a later batter's pure skip: actions
+  exactly `skip`, actors exactly that batter's own ID, runs_added = outs_added = 0,
+  outs_after = outs_before, before snapshot = after snapshot (null-equal) and before snapshot
+  = previous play's after snapshot.
+* All or nothing per group. Nothing is marked after a return of `original`, a live action or
+  a skip with an extra label, a run, an out, a snapshot change or broken chain, a wrong or
+  missing actor, a null batter in the suffix, or when `original` has no play other than a
+  pure skip (an all-skip group).
+
+`outcomes(plays, normalize=True)` drops only the marked plays from the active portion, then
+runs every existing check (batter change, duplicate runner, kunnari, actor attribution) on
+it. The input frame is not changed and the appearance key is kept; callers that need the raw
+rows (rotation, tactics) keep using `plays`, and `plays[trailing_skips(plays)]` lists the
+trimmed ones. Real changes, returns, broken chains and ambiguous evidence stay
+`batter_changed`/quarantined. A verified skip is state-neutral, so the final snapshot, outs and
+live/non-attempt status of the active portion are those of the full appearance: an otherwise
+identical out, wound, hold, advance or score gets the same label with or without skips (tested
+with one to three skipped batters). `normalize=False` reproduces 9666902 apart from the new
+columns.
+
+| column | type | meaning |
+|---|---|---|
+| `skips` | int8 | trailing-skip plays trimmed from the appearance (0 if none) |
+| `normalized` | bool | skips > 0 |
+
+Archive skip rows carry the skipped player's ID in `actors`. NO_ACTOR only means that "skip"
+gives no label: an untrimmed skip row with an actor cannot be aligned and sets `unaligned`.
+
+`skip_changes(raw, normalized)` compares `outcomes(plays, normalize=False)` with the default
+run (both re-labelled from the plays, optionally `link()`ed) and counts, by year, origin and
+isolation, every record that was normalized or changed resolution, attempt, dest, reason or
+quarantine: `year, origin, isolated, normalized, changed, resolution_raw, resolution,
+reason_raw, reason, eligible_raw, eligible, n`. `eligible` mirrors the first #7 adapter
+checks (linked, usable, isolated, unquarantined, advance/score/out/wound); #7 still applies its
+own batter and context checks. Prior examples are not re-admitted wholesale: a normalized
+record enters only if the re-run labelling of its active portion passes.
+
 ### Entry into the #7 adapter
 
 Checked read-only against `joint_advance.adapt()` at #7 head 23955f3. It keeps only linked,
@@ -116,17 +162,29 @@ the new columns. #7 changes that recognise unknown columns by name should treat 
 `marker`, `evidence`, `labels` and `batters` as known audit columns, not as flags: `kunnari=1`
 marks a verified, accepted play.
 
+Round 3: checked read-only against #7 head 2330dfe. Its `KNOWN` set already lists `kunnari`,
+`marker`, `evidence`, `labels` and `batters`. The new `skips` and `normalized` columns are not
+in `KNOWN` but do not match its `FLAG` pattern
+(`quarantin|ambig|flag|conflict|suspect|chang|mismatch|attribut|kunnari|warn`), so `flags()`
+ignores them and they never exclude a row. A normalized record enters #7 exactly like any other
+record with the same resolution. #7 may add both to `KNOWN` for clarity.
+
 ### Private-data command (owner only)
 
 ```powershell
-$env:PYTHONPATH = "src"; python -m pesisresearch.runner_outcomes --first 2021 --last 2026
+$env:PYTHONPATH = "src"
+# Normalized run (default): also writes skip_changes.csv (raw vs normalized).
+python -m pesisresearch.runner_outcomes --first 2021 --last 2026
+# Raw before-run, reproducing the round-2 selection (skips = 0, normalized = False).
+python -m pesisresearch.runner_outcomes --first 2021 --last 2026 --raw
 ```
 
-This writes a new `RunnerOutcomes_<stamp>` research snapshot containing:
+Each run writes a new `RunnerOutcomes_<stamp>` research snapshot containing:
 
 * `outcomes.parquet`: RECORD plus the link columns. RECORD adds `marker`, `kunnari`,
-  `evidence` and `batters` and renames the old `evidence` to `labels`.
+  `evidence`, `batters`, `skips` and `normalized` and renames the old `evidence` to `labels`.
 * `confusion.csv`, `opportunities.csv`, `exclusions.csv` and `multi.csv`.
-* `report.md` and `manifest.json`.
+* `skip_changes.csv` (normalized run only): the `skip_changes` schema above.
+* `report.md` (mode and number of normalized records) and `manifest.json`.
 
 Historical results are pending.
