@@ -10,10 +10,13 @@ Sibling modules are imported lazily inside the stages. A missing module or API i
 
 Shared contract: s = 8 * outs + mask (first=1, second=2, third=4), item = 25 * runs + t with
 t = 24 ending the half, source codes 0 empty, 1-3 pre-play base, 4 batter, -1 unresolved. The
-lookup maps (s, item) to (sources (K,3) int8, cdf (K,) float64) with cdf[-1] == 1.0.
+lookup maps (s, item) to (sources (K,3) int8, cdf (K,) float64) with cdf[-1] == 1.0. Kunnari
+evidence (#1 columns kunnari, marker, technical, evidence) is audit data: a verified kunnari
+batter scores and stays on third (e.g. (0, 29, [0, 0, 4])), and evidence never enters the key.
 """
 import importlib
 import inspect
+import itertools
 import sys
 import tempfile
 import traceback
@@ -25,22 +28,36 @@ import pandas as pd
 HALF = ["game_id", "period", "inning", "turn"]
 KEYS = HALF + ["appearance"]
 SOURCES = ["src1", "src2", "src3"]
+RAW = ["raw1", "raw2", "raw3"]
 ROWS = ["year", "game_id", "s", "item", *SOURCES, "valid"]
+EVIDENCE = ["kunnari", "marker", "technical", "evidence"]
 TRAIN = (2021, 2022)
 EVAL = 2023
 GAMES = 3
 SUB = 99999
 BASES = ["first", "second", "third"]
+KUNNARI = "löi kunnarin!"
+# #1 reasons decided by run and out accounting alone, so #3 and #4 can judge the raw tuple.
+COUNTED = (
+    "kunnari_contradicted", "kunnari_unverified", "runs_exceed_departures", "technical_out",
+    "outs_exceed_departures",
+)
 # "module": [attribute or "function:parameter"]. Owner branch in the label.
 REQUIRED = {
-    "pesisresearch.movement_rows": ["build_rows", "reasons", "coverage"],
+    "pesisresearch.movement_rows": [
+        "build_rows:credit", "reasons", "coverage", "compare", "transitions", "AUDIT",
+    ],
+    "pesisresearch.batter_conflicts": ["batter_conflicts", "summary"],
     "pesisresearch.movement_checks": [
-        "validate_assignment", "row_reasons", "audit", "pack_sources",
+        "validate_assignment:kunnari", "validate_assignment:technical", "row_reasons", "audit",
+        "prefilter", "pack_sources",
     ],
     "pesisresearch.movement_model": [
-        "fit_lookup:min_support", "audit", "diagnostics", "evaluate", "reason", "read",
+        "fit_lookup:min_support", "audit", "diagnostics", "evaluate", "reason:kunnari", "read",
     ],
-    "pesisresearch.movement_chains": ["track:owners_fn", "summarize", "evaluate:fit", "read"],
+    "pesisresearch.movement_chains": [
+        "track:owners_fn", "track:audit_fn", "summarize", "evaluate:fit", "compare", "read",
+    ],
     "pesisresearch.runner_tracking": ["compile_lookup", "fold_lookup:fit", "read_rows"],
     "pesisresearch.conditional": [
         "track_owners", "identity_key", "next_owners", "turn:tracking", "games:tracking",
@@ -48,11 +65,12 @@ REQUIRED = {
     "pesisresearch.second": ["synchronized:tracking"],
 }
 EVENTS = {
-    "pesisresearch.runner_outcomes": ["outcomes", "link"],
-    "pesisresearch.joint_advance": ["adapt", "COLUMNS"],
+    "pesisresearch.runner_outcomes": ["outcomes", "link", "RECORD"],
+    "pesisresearch.joint_advance": ["adapt", "COLUMNS", "funnel", "common", "reasons"],
 }
 OWNERS = {
     "movement_rows": "#1 research/runner-extract",
+    "batter_conflicts": "#1 research/runner-extract",
     "movement_checks": "#4 research/runner-legality",
     "movement_model": "#3 research/runner-estimate",
     "movement_chains": "#5 research/runner-chains",
@@ -168,8 +186,74 @@ def same_lookup(a, b):
     )
 
 
-# Synthetic replay. A play is (after, runs, outs[, actors]). After entries: None empty,
-# "b" batter, 1-3 the occupant of that base before the play, "x" an unlinked substitute.
+# Round trips. Integer width is platform dependent (int32 is the default on Windows with
+# NumPy 1.x, readers return int64), so declared integral columns are compared as int64 after
+# checking type, range and missing values. Everything else is compared exactly, by position.
+INT64 = (int(np.iinfo(np.int64).min), int(np.iinfo(np.int64).max))
+INTEGRAL = {
+    **{c: (0, INT64[1]) for c in ["year", "game_id", *HALF[1:], "appearance"]},
+    "s": (0, 23), "t": (0, 24), "item": (0, 124), "runs": (0, 4), "kunnari": (0, 1),
+    **{c: (-1, 4) for c in SOURCES + RAW},
+}
+FLAGS = ("valid", "marker", "technical")
+
+
+def integral(values, name, bounds=INTEGRAL):
+    """(int64 array, None) for an integer column within its declared range, else (None, why).
+
+    Booleans, floats (integral or not), objects and missing values are rejected rather than
+    cast, so a lossy or partial conversion can never pass.
+    """
+    dtype = values.dtype
+    if pd.api.types.is_bool_dtype(dtype) or not pd.api.types.is_integer_dtype(dtype):
+        return None, f"{name}: dtype {dtype} is not an integer type"
+    if values.isna().any():
+        return None, f"{name}: {int(values.isna().sum())} missing values"
+    lo, hi = bounds.get(name, INT64)
+    if len(values) and (values.min() < lo or values.max() > hi):
+        return None, f"{name}: values outside [{lo}, {hi}]"
+    return values.to_numpy(np.int64), None
+
+
+def same_rows(expected, got, bounds=INTEGRAL, flags=FLAGS):
+    """Problems comparing a frame with its read-back copy; empty means identical.
+
+    Columns of expected must exist in got. Rows are compared by position (order is strict).
+    Declared integral columns may differ in integer width only; flags must be boolean on
+    both sides; all other columns must be equal including dtype.
+    """
+    out = []
+    gone = [c for c in expected.columns if c not in got.columns]
+    if gone:
+        return [f"missing columns {gone}"]
+    if len(expected) != len(got):
+        return [f"{len(expected)} rows expected, {len(got)} read"]
+    for c in expected.columns:
+        a, b = expected[c].reset_index(drop=True), got[c].reset_index(drop=True)
+        if c in bounds:
+            (x, why_a), (y, why_b) = integral(a, c, bounds), integral(b, c, bounds)
+            problems = [w for w in (why_a, why_b) if w]
+            if problems:
+                out += problems
+            elif not np.array_equal(x, y):
+                out.append(f"{c}: values differ in {int((x != y).sum())} rows")
+        elif c in flags:
+            if not (pd.api.types.is_bool_dtype(a.dtype) and pd.api.types.is_bool_dtype(b.dtype)):
+                out.append(f"{c}: dtypes {a.dtype}, {b.dtype} are not both boolean")
+            elif not np.array_equal(a.to_numpy(bool), b.to_numpy(bool)):
+                out.append(f"{c}: values differ")
+        elif not a.equals(b):
+            out.append(f"{c}: values or dtype differ ({a.dtype}, {b.dtype})")
+    return out
+
+
+# Synthetic replay. A play is (after, runs, outs[, options]). After entries: None empty,
+# "b" the play's batter, 1-3 the occupant of that base before the play, "x" an unlinked
+# substitute. Options: actors/actions (replace the generated ones), kunnari (True: marker on
+# the batter; "unaligned": an extra action name without an actor; "runner": the marker on the
+# first scoring runner), technical (a technical action), batter (offset of this play's batter
+# ID) and reason (the #1 reason expected for the appearance). Without a reason the appearance
+# is expected valid unless a destination has no traceable source (unknown_runner).
 H1 = [  # first through third, stranded: (0,1) (1,10) (10,20) (20,24)
     [(("b", None, None), 0, 0)],
     [((None, 1, None), 0, 1)],
@@ -199,14 +283,19 @@ HS = [  # sparse keys, once per season: (0,2) (2,12) (12,20)
 ]
 HI = [  # invalid labels: missing actors, then an unlinked substitute
     H1[0],
-    [((None, 1, None), 0, 1, "")],
+    [((None, 1, None), 0, 1, dict(actors="", actions="", reason="missing_actors"))],
     [((None, None, "x"), 0, 1)],
     H1[3],
 ]
-HC = [  # contract probe: one out while the batter reaches first, nobody else on base (0,9)
-    [(("b", None, None), 0, 1)],
+HC = [  # one out while the batter reaches first, nobody else on base: (0,9) is impossible
+    [(("b", None, None), 0, 1, dict(reason="outs_exceed_departures"))],
     [((1, None, None), 0, 1)],
     [((None, None, None), 0, 1)],
+]
+HCT = [  # the same with a technical out: review category, still excluded
+    [(("b", None, None), 0, 1, dict(technical=True, reason="technical_out"))],
+    HC[1],
+    HC[2],
 ]
 HU = [  # evaluation season only: (1,6) (6,14) (14,22) never seen in training
     H1[0],
@@ -215,12 +304,84 @@ HU = [  # evaluation season only: (1,6) (6,14) (14,22) never seen in training
     [((None, 2, 3), 0, 1)],
     [((None, None, None), 0, 1)],
 ]
+# Kunnari: the batter scores and stays on third. Then the next batter either leaves him on
+# third with an out (A) or brings him home with an out (B), and the half ends.
+K1 = ((None, None, "b"), 1, 0, dict(kunnari=True))  # (0,29,[0,0,4])
+HOLD = [((None, None, 3), 0, 1)]  # (4,12,[0,0,3]) or (12,20,[0,0,3])
+HOME = [((None, None, None), 1, 1)]  # (4,33,[0,0,0]) or (12,41,[0,0,0])
+END = [((None, None, None), 0, 2)]  # (12,24) (8,24)
+HK1A = [[K1], HOLD, END]
+HK1B = [[K1], HOME, END]
+# Loaded first and second; the lead runner scores, the other is out, the batter's kunnari:
+# (0,1) (1,3) (3,62,[0,0,4]), then (12,20) or (12,41), then (20,24) or (16,24).
+K2 = ((None, None, "b"), 2, 1, dict(kunnari=True))
+HK2A = [H3A[0], H3A[1], [K2], HOLD, [((None, None, None), 0, 1)]]
+HK2B = [H3A[0], H3A[1], [K2], HOME, [((None, None, None), 0, 1)]]
+# A runner from first scores alongside the kunnari: (0,1) (1,54,[0,0,4]), then as HK1.
+K3 = ((None, None, "b"), 2, 0, dict(kunnari=True))
+HK3A = [H3A[0], [K3], HOLD, END]
+HK3B = [H3A[0], [K3], HOME, END]
+KUNNARI_HALVES = ["HK1A", "HK1B", "HK2A", "HK2B", "HK3A", "HK3B"]
+# Disputed evidence, excluded by #1 under its own reason and never accepted.
+HKU = [  # marker present but actions and actors cannot be aligned (absent evidence)
+    [((None, None, "b"), 1, 0, dict(kunnari="unaligned", reason="kunnari_unverified"))],
+    HOLD,
+    END,
+]
+HKN = [  # the same transition without any marker
+    [((None, None, "b"), 1, 0, dict(reason="runs_exceed_departures"))],
+    HOLD,
+    END,
+]
+HKC = [  # marker aligned to the scoring runner, not the batter (contradicted)
+    H3A[0], H3A[1],
+    [((None, None, "b"), 2, 1, dict(kunnari="runner", reason="kunnari_contradicted"))],
+    HOLD,
+    [((None, None, None), 0, 1)],
+]
+HT = [  # ordinary technical out of the runner from first: (1,9,[4,0,0]) is legal
+    H3A[0],
+    [(("b", None, None), 0, 1, dict(technical=True))],
+    [((None, None, None), 0, 2)],
+]
+HB = [  # the batter ID changes inside an appearance: (1,3) with a second batter
+    H3A[0],
+    [((1, None, None), 0, 0, dict(actors="", actions="")),
+     (("b", 1, None), 0, 0, dict(batter=500, reason="batter_conflict"))],
+    [((None, None, None), 0, 3)],
+]
+NEGATIVE = ["HKU", "HKN", "HKC", "HT", "HC", "HCT", "HB"]
+SCRIPTS = dict(
+    H1=H1, H2=H2, H3A=H3A, H3B=H3B, HS=HS, HI=HI, HC=HC, HCT=HCT, HU=HU, HK1A=HK1A, HK1B=HK1B,
+    HK2A=HK2A, HK2B=HK2B, HK3A=HK3A, HK3B=HK3B, HKU=HKU, HKN=HKN, HKC=HKC, HT=HT, HB=HB,
+)
+EXPECTED = {
+    "kunnari_unverified": (("needs_evidence",), "unverified kunnari"),
+    "runs_exceed_departures": (("needs_evidence",), "unverified kunnari"),
+    "kunnari_contradicted": (("needs_evidence",), "unverified kunnari"),
+    "outs_exceed_departures": (("excess_outs",), "conservation"),
+    "technical_out": (("technical_review",), "conservation"),
+}
+# Engine halves along the learned kunnari keys: moves, split (fail, success) of the next
+# batter, hitter slot, next slot, runs on the kunnari item.
+KCASES = [
+    ({0: 29, 12: 24, 8: 24}, {4: (12, 33)}, 0, 1, 1),
+    ({0: 1, 1: 3, 3: 62, 20: 24, 16: 24}, {12: (20, 41)}, 2, 3, 2),
+    ({0: 1, 1: 54, 12: 24, 8: 24}, {4: (12, 33)}, 1, 2, 2),
+]
+KKEYS = [(0, 29), (3, 62), (1, 54)]
 
 
-def actors(before, after, batter, runs, outs):
-    """Actor IDs and replay labels for one play: movers "eteni", the removed "paloi"."""
+def actors(before, after, batter, runs, outs, kunnari=None):
+    """Actor IDs and replay labels for one play: movers "eteni", the removed "paloi".
+
+    With a kunnari the batter keeps one run and gets the "löi kunnarin!" label (on the first
+    scoring runner instead for kunnari="runner"; plus an unpaired action name for
+    "unaligned").
+    """
     ids, labels = [], []
-    scored = runs
+    scored = runs - bool(kunnari)
+    marker = kunnari == "runner"
     for b in (2, 1, 0):
         p = before[b]
         if p is None or p in after and after.index(p) == b:
@@ -230,70 +391,99 @@ def actors(before, after, batter, runs, outs):
             labels.append("eteni")
         elif scored:
             scored -= 1
-            labels.append("eteni")
+            labels.append(KUNNARI if marker else "eteni")
+            marker = False
         else:
             outs -= 1
             labels.append("paloi")
-    if batter in after or scored:
+    if kunnari in (True, "unaligned"):
+        ids.append(batter)
+        labels.append(KUNNARI)
+    elif batter in after or scored:
         ids.append(batter)
         labels.append("eteni")
     elif outs > 0:
         ids.append(batter)
         labels.append("paloi")
+    if kunnari == "unaligned":
+        labels.append("eteni")
     return ",".join(map(str, ids)), "|".join(labels)
+
+
+def schedule(year, game, shuffle=None, extra=()):
+    """Half script names of one synthetic game."""
+    halves = ["H1", "H2", "H3A", "H3A", "H3B"]
+    if year == shuffle:
+        halves = ["H1", "H2", "H3B", "H3B", "H3A"]
+    halves += KUNNARI_HALVES
+    if game == 0:
+        halves += ["HS"] + (["HI"] if year < EVAL else []) + (["HU"] if year == EVAL else [])
+        halves += NEGATIVE
+    return halves + list(extra)
 
 
 def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=()):
     """Synthetic states, plays and expected labels in the repository column names.
 
-    Each season has `games` games of H1, H2, H3A, H3A, H3B. The first game of each season
-    adds HS, and of each training season HI. The evaluation season's first game adds HU.
+    Each season has `games` games of H1, H2, H3A, H3A, H3B and the six kunnari halves. The
+    first game of each season adds HS, the disputed-evidence, technical, impossible-out and
+    batter-change halves (NEGATIVE), and HI in training seasons or HU in the evaluation season.
     shuffle: a year whose ambiguous halves swap H3A and H3B (changes labels, not states).
-    extra: further half scripts for the first game of every season.
+    extra: further half script names (or scripts) for the first game of every season.
+
+    The expected labels are for checking only and never enter the pipeline: masked sources,
+    valid and reason as #1 should export them, raw1-raw3 the unmasked sources, and the kunnari
+    evidence columns.
     """
     states, plays, labels = [], [], []
     for year in years:
         for g in range(games):
             game = year * 100 + g
-            halves = [H1, H2, H3A, H3A, H3B]
-            if year == shuffle:
-                halves = [H1, H2, H3B, H3B, H3A]
-            if g == 0:
-                halves += [HS] + ([HI] if year < EVAL else []) + ([HU] if year == EVAL else [])
-                halves += list(extra)
             seq = 0
-            for h, script in enumerate(halves):
-                key = dict(game_id=game, period=h // 6, inning=(h % 6) // 2, turn=h % 2)
+            halves = schedule(year, g, shuffle, extra if g == 0 else ())
+            for h, name in enumerate(halves):
+                script = SCRIPTS[name] if isinstance(name, str) else name
+                key = dict(game_id=game, period=(h // 2) % 2, inning=h // 4, turn=h % 2)
                 before, outs = [None] * 3, 0
                 for a, appearance in enumerate(script, 1):
                     batter = game * 1000 + h * 20 + a
                     start, s, runs = list(before), 8 * outs + sum(
                         1 << b for b in range(3) if before[b] is not None
                     ), 0
-                    for play in appearance:
-                        target, r, o = play[:3]
+                    opts = [dict(p[3]) if len(p) > 3 else {} for p in appearance]
+                    for play, o in zip(appearance, opts):
+                        target, r, added = play[:3]
+                        hitter = batter + o.get("batter", 0)
                         after = [
-                            None if c is None else batter if c == "b" else SUB if c == "x"
+                            None if c is None else hitter if c == "b" else SUB if c == "x"
                             else before[c - 1] for c in target
                         ]
-                        ids, acts = actors(before, after, batter, r, o)
-                        if len(play) > 3:
-                            ids, acts = play[3], ""
+                        ids, acts = actors(before, after, hitter, r, added, o.get("kunnari"))
+                        if "actors" in o:
+                            ids, acts = o["actors"], o["actions"]
+                        if o.get("technical"):
+                            acts = "|".join(["technical"] + [x for x in acts.split("|") if x])
                         seq += 1
                         plays.append(
-                            dict(key, appearance=a, sequence=seq, batter=batter,
+                            dict(key, appearance=a, sequence=seq, batter=hitter,
                                  **{f"{n}_before": v for n, v in zip(BASES, before)},
                                  **{f"{n}_after": v for n, v in zip(BASES, after)},
                                  runs_added=r, actors=ids, actions=acts, outs_before=outs,
-                                 outs_added=o, outs_after=outs + o)
+                                 outs_added=added, outs_after=outs + added)
                         )
-                        before, outs, runs = after, outs + o, runs + r
+                        before, outs, runs = after, outs + added, runs + r
                     t = 24 if outs >= 3 else 8 * outs + sum(
                         1 << b for b in range(3) if before[b] is not None
                     )
                     src = [0 if t == 24 or p is None else 4 if p == batter else
                            start.index(p) + 1 if p in start else -1 for p in before]
-                    invalid = any(len(p) > 3 for p in appearance) or -1 in src
+                    why = [o["reason"] for o in opts if "reason" in o]
+                    reason = why[0] if why else "unknown_runner" if -1 in src else "ok"
+                    marks = [o.get("kunnari") for o in opts if o.get("kunnari")]
+                    evidence = (
+                        "none" if not marks else "kunnari" if marks == [True]
+                        else "unaligned" if marks == ["unaligned"] else "contradicted"
+                    )
                     states.append(
                         dict(key, appearance=a, year=year, s=s, t=t, runs=runs, mask=s % 8,
                              usable=True, batter=batter, outs=s // 8, slot=(a - 1) % 12 + 1,
@@ -301,7 +491,11 @@ def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=()):
                     )
                     labels.append(
                         dict(key, appearance=a, year=year, s=s, item=25 * runs + t,
-                             **dict(zip(SOURCES, [-1] * 3 if invalid else src)), valid=not invalid)
+                             **dict(zip(SOURCES, src if reason == "ok" else [-1] * 3)),
+                             valid=reason == "ok", reason=reason, **dict(zip(RAW, src)),
+                             kunnari=int(evidence == "kunnari"), marker=bool(marks),
+                             technical=any(o.get("technical", False) for o in opts),
+                             evidence=evidence, script=name if isinstance(name, str) else "")
                     )
                     if t == 24:
                         before = [None] * 3
@@ -310,6 +504,16 @@ def replay(years=TRAIN + (EVAL,), games=GAMES, shuffle=None, extra=()):
     p[cols] = p[cols].astype("Int64")
     return pd.DataFrame(states), p, pd.DataFrame(labels)
 
+
+def deterministic(moves, split=None):
+    """Engine base CDFs where each state moves to one item. split: state -> (fail, success)."""
+    base = np.ones((4, 261, 24, 125))
+    for s, item in moves.items():
+        base[:, :, s, :item] = 0
+    for s, (fail, success) in (split or {}).items():
+        base[:, :, s, :fail] = 0
+        base[:, :, s, fail:success] = 0.5
+    return base
 
 
 # Stages. Each returns a list of (check, passed, detail).
@@ -321,7 +525,8 @@ class Checks(list):
 
 
 def stage_extract(ctx, out):
-    from .movement_rows import build_rows, coverage, reasons
+    from .batter_conflicts import batter_conflicts
+    from .movement_rows import build_rows, compare, coverage, reasons, transitions
 
     states, plays, labels = ctx["states"], ctx["plays"], ctx["labels"]
     rows = build_rows(states, plays)
@@ -329,17 +534,47 @@ def stage_extract(ctx, out):
     out.add("rows follow the shared contract", not check_rows(rows), check_rows(rows))
     got = rows.merge(labels, on=KEYS, suffixes=("", "_expected"), validate="1:1")
     ok = len(got) == len(labels) == len(rows)
-    for c in ["year", "s", "item", *SOURCES, "valid"]:
+    for c in ["year", "s", "item", *SOURCES, "valid", "reason"]:
         ok &= got[c].eq(got[c + "_expected"]).all()
-    out.add("labels recovered for every appearance", ok, f"{len(rows)} rows")
     why = sorted(set(rows.reason[~rows.valid]))
-    out.add("invalid evidence kept with a reason", why == ["missing_actors", "unknown_runner"], why)
+    out.add("labels and reasons recovered for every appearance", ok, f"{len(rows)} rows, {why}")
+    ok = all(got[c].astype(object).eq(got[c + "_expected"].astype(object)).all()
+             for c in EVIDENCE)
+    out.add("kunnari evidence columns as expected", ok and rows.kunnari.isin([0, 1]).all(),
+            got.groupby(["evidence", "reason"]).size().to_dict())
+    k = got[got.kunnari.eq(1)]
+    out.add("verified kunnari only with a batter-aligned marker and the batter on third",
+            len(k) == len(KUNNARI_HALVES) * GAMES * 3 and k.valid.all() and k.marker.all()
+            and k.src3.eq(4).all() and (k["item"] // 25 >= 1).all())
+    p = plays.groupby(HALF).runs_added.sum()
+    r = rows.groupby(HALF)["item"].apply(lambda x: (x // 25).sum())
+    out.add("no duplicate score: item runs equal replay runs in every half",
+            rows["item"].floordiv(25).eq(rows.runs).all() and r.sort_index().equals(p.sort_index()),
+            dict(item_runs=int(r.sum()), replay_runs=int(p.sum())))
     rng = np.random.default_rng(0)
     again = build_rows(states.sample(frac=1, random_state=1),
                        plays.iloc[rng.permutation(len(plays))])
     out.add("input order does not change rows", again.equals(rows))
     out.add("reasons and coverage tables", {"year", "reason", "n"} <= set(reasons(rows))
             and {"year", "base", "share"} <= set(coverage(rows)))
+    old = build_rows(states, plays, credit=False)
+    ctx["old"] = old
+    flow = transitions(old, rows)
+    moved = flow[flow.before.ne(flow.after)]
+    gained, lost = moved[moved.after.eq("ok")], moved[moved.before.eq("ok")]
+    out.add("#1 transitions: only verified kunnari rows become valid, none lost",
+            gained.n.sum() == len(k) and gained.evidence.eq("kunnari").all() and lost.empty,
+            moved[["before", "after", "evidence", "n"]].to_dict("records"))
+    c = compare(old, rows)
+    out.add("#1 comparison by marker and status",
+            {"year", "marker", "status", "reason", "before", "after", "change"} <= set(c)
+            and c.before.sum() == c.after.sum() == len(rows))
+    diag = batter_conflicts(rows, states, plays)
+    expected = labels.reason.eq("batter_conflict").sum()
+    out.add("#1 batter_conflicts diagnoses each conflict",
+            len(diag) == expected > 0 and diag.replay_batters.eq(2).all(),
+            diag[["replay_batters", "category", "other_reason"]].value_counts().to_dict())
+    cols = KEYS + ["year", "s", "t", "runs", "item", *SOURCES, "valid", "reason", *EVIDENCE]
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "rows.csv"
         rows.to_csv(path, index=False)
@@ -347,55 +582,91 @@ def stage_extract(ctx, out):
         from .movement_model import read as model_read
         from .runner_tracking import read_rows
 
-        back = [f(path) for f in (model_read, chains_read, read_rows)]
-    ok = all(b[ROWS].equals(rows[ROWS]) for b in back)
-    out.add("rows.csv round trip readable by #3, #5 and #2", ok)
+        back = {n: f(path) for n, f in [("#3", model_read), ("#5", chains_read),
+                                         ("#2", read_rows)]}
+    problems = {n: same_rows(rows[cols], b) for n, b in back.items()}
+    widths = {c: str(rows[c].dtype) for c in ["year", "game_id", "item", "kunnari"]}
+    out.add("rows.csv round trip readable by #3, #5 and #2",
+            not any(problems.values()), {**{n: p for n, p in problems.items() if p}, **widths})
 
 
 def stage_audit(ctx, out):
-    from .movement_checks import audit, pack_sources, validate_assignment
+    from .movement_checks import audit, pack_sources, prefilter, validate_assignment
     from .movement_model import audit as status
-    from .movement_model import reason
+    from .movement_model import fit_lookup, reason
 
-    rows = ctx["rows"]
+    rows, labels = ctx["rows"], ctx["labels"]
     a = audit(rows)
-    out.add("#4: no valid row impossible or unresolved",
-            a["valid_impossible_rows"] == 0 and a["valid_unresolved_rows"] == 0, a["reasons"])
+    out.add("#4: no valid row impossible, exceptional or unresolved, no evidence conflicts",
+            a["valid_impossible_rows"] == 0 and a["valid_exception_rows"] == 0
+            and a["valid_unresolved_rows"] == 0 and a["evidence_conflicts"] == 0,
+            {k: v for k, v in a["reasons"].items() if v})
     st = status(rows)
     out.add("#3 audit: valid rows complete, none malformed",
             st.eq("complete").sum() == rows.valid.sum() and not st.str.startswith("malf").any())
-    v = rows[rows.valid]
-    agree = all(
-        validate_assignment(s, i, (a1, a2, a3)) == () and reason(s, i, (a1, a2, a3)) == ""
-        for s, i, a1, a2, a3 in v[["s", "item", *SOURCES]].itertuples(index=False)
-    )
-    out.add("#4 and #3 accept every valid row", agree)
-    packed = pack_sources(v)
-    out.add("#4 pack_sources int8", packed.dtype == np.int8 and packed.shape == (len(v), 3))
-    # Contract probe, reported but not scored: the three conservation rules differ.
-    from .movement_model import fit_lookup
-    from .movement_rows import build_rows
-
-    states, plays, _ = replay(years=(EVAL - 1,), games=1, extra=[HC])
-    extra = build_rows(states, plays)
-    row = extra[(extra.s == 0) & (extra["item"] == 9)]
+    # Parity on the raw tuples, each row with its own #1 evidence.
+    z = rows.merge(labels[KEYS + RAW + ["script"]], on=KEYS, validate="1:1")
+    judged = z[z.reason.isin(("ok",) + COUNTED)]
+    found = []
+    for row in judged.itertuples(index=False):
+        raw = (row.raw1, row.raw2, row.raw3)
+        v4 = validate_assignment(row.s, row.item, raw, row.kunnari, row.technical)
+        v3 = reason(row.s, row.item, raw, row.kunnari)
+        found.append((row.reason, row.s, row.item, raw, row.technical, v4, v3))
+    agree = [f for f in found if (f[0] == "ok") == (f[5] == ()) == (f[6] == "")]
+    out.add("#1 valid, #4 verdict and #3 reason agree on every accounting-decidable row",
+            len(agree) == len(found) == len(judged) > 0,
+            f"{len(agree)}/{len(found)}; skipped identity reasons "
+            f"{sorted(set(z.reason) - set(judged.reason))}")
+    codes = {(f[0], f[1], f[2], f[3], bool(f[4]), f[5], f[6]) for f in found if f[0] != "ok"}
+    ok = all(EXPECTED[c[0]] == c[5:] for c in codes)
+    probe = {c for c in codes if c[1:4] == (0, 9, (4, 0, 0))}
+    out.add("(0,9,[4,0,0]) rejected by #1, #4 and #3; technical => technical_out/review",
+            ok and probe == {
+                ("outs_exceed_departures", 0, 9, (4, 0, 0), False, ("excess_outs",),
+                 "conservation"),
+                ("technical_out", 0, 9, (4, 0, 0), True, ("technical_review",), "conservation"),
+            }, sorted(codes))
+    tech = z[z.script.eq("HT") & z.s.eq(1) & z["item"].eq(9)]
+    out.add("ordinary technical out (1,9,[4,0,0]) accepted by all three",
+            len(tech) == 3 and tech.valid.all() and tech.technical.all()
+            and validate_assignment(1, 9, (4, 0, 0), 0, True) == ()
+            and reason(1, 9, (4, 0, 0)) == "")
+    diff = [
+        (s, item, src, k) for s, item in itertools.product(range(24), range(125))
+        for src in itertools.product(range(5), repeat=3) for k in (0, 1)
+        if (validate_assignment(s, item, src, k) == ()) != (reason(s, item, src, k) == "")
+    ]
+    out.add("#4 and #3 agree on every complete tuple with kunnari 0 and 1",
+            not diff, diff[:5])
+    pre = prefilter(rows)
+    out.add("#4 prefilter: no potential false exclusions",
+            pre["potential_false_exclusions"] == 0 and pre["accepted"] == rows.valid.sum(),
+            pre["excluded_verdicts"])
+    # Negative control: hand-accepting the disputed rows must be caught by #3 and #4.
+    edited = rows.copy()
+    bad = z.reason.isin(["kunnari_unverified", "kunnari_contradicted", "runs_exceed_departures"])
+    edited.loc[bad.to_numpy(), SOURCES] = z.loc[bad, RAW].to_numpy()
+    edited.loc[bad.to_numpy(), "valid"] = True
     try:
-        fit_lookup(pd.concat([rows, extra], ignore_index=True), EVAL)
-        fit = "fits"
-    except ValueError as e:
-        fit = f"raises ValueError: {e}"
-    ctx["notes"].append(
-        f"(s=0, item=9, sources 4,0,0): #1 valid={row.valid.tolist()}, #4 "
-        f"{validate_assignment(0, 9, (4, 0, 0))}, #3 reason={reason(0, 9, (4, 0, 0))!r}; "
-        f"#3 fit_lookup on rows with it {fit}"
-    )
+        fit_lookup(edited, EVAL)
+        raised = False
+    except ValueError:
+        raised = True
+    out.add("negative control: hand-edited validity flags are rejected by #3 and #4",
+            bad.sum() > 0 and raised and audit(edited)["valid_exception_rows"] == bad.sum())
+    packed = pack_sources(rows[rows.valid])
+    out.add("#4 pack_sources int8",
+            packed.dtype == np.int8 and packed.shape == (rows.valid.sum(), 3))
+    table = pd.Series([f"{f[0]} -> {'+'.join(f[5])} / {f[6]}" for f in found if f[0] != "ok"])
+    ctx["notes"].append(f"rejections #1 -> #4 / #3: {table.value_counts().to_dict()}")
 
 
 def stage_lookup(ctx, out):
     from .movement_model import diagnostics, evaluate, fit_lookup
     from .movement_rows import build_rows
 
-    rows = ctx["rows"]
+    rows, labels = ctx["rows"], ctx["labels"]
     lookup = fit_lookup(rows, EVAL)
     ctx["lookup"] = lookup
     out.add("lookup follows the shared contract", not check_lookup(lookup), check_lookup(lookup))
@@ -405,10 +676,26 @@ def stage_lookup(ctx, out):
     out.add("ambiguous (3,13) keeps both assignments",
             src.tolist() == [[4, 0, 2], [4, 0, 1]] and np.allclose(cdf, [2 / 3, 1]),
             [src.tolist(), cdf.tolist()])
-    d = diagnostics(rows, EVAL).set_index(["s", "item"]).status
+    got = {k: (lookup[k][0].tolist(), lookup[k][1].tolist()) for k in KKEYS if k in lookup}
+    out.add("learned kunnari keys hold only the batter on third",
+            got == {k: ([[0, 0, 4]], [1.0]) for k in KKEYS}, got)
+    after = {(4, 12), (4, 33), (12, 20), (12, 41), (12, 24), (8, 24), (16, 24), (20, 24)}
+    out.add("plays after the kunnari supported", after <= set(lookup), sorted(after - set(lookup)))
+    d = diagnostics(rows, EVAL).set_index(["s", "item"])
+    past = labels[labels.year < EVAL]
+    k29 = past[past.s.eq(0) & past["item"].eq(29)]
+    expect = (int(k29.valid.sum()), int(k29.evidence.isin(["unaligned", "contradicted"]).sum()))
+    seen = tuple(int(d.loc[(0, 29), c]) for c in ["train_kunnari", "train_evidence"])
+    out.add("#3 diagnostics: (0,29) support from verified rows, disputed rows counted apart",
+            seen == expect and expect[0] >= 5 and expect[1] > 0
+            and d.loc[(0, 29), "train"] == expect[0], dict(zip(["kunnari", "disputed"], seen)))
+    old = fit_lookup(ctx["old"], EVAL)
+    out.add("positive control: without the kunnari credit the keys fall back",
+            not set(KKEYS) & set(old) and set(old) <= set(lookup))
+    ctx["old_lookup"] = old
     out.add("sparse (0,2) and unseen (1,6) left to the fallback",
             (0, 2) not in lookup and (1, 6) not in lookup
-            and d.get((0, 2)) == "sparse" and d.get((1, 6)) == "unseen")
+            and d.status.get((0, 2)) == "sparse" and d.status.get((1, 6)) == "unseen")
     ctx["early"] = fit_lookup(rows, TRAIN[1])
     out.add("single-season fold has no supported H1 key", (1, 10) not in ctx["early"])
     out.add("invalid rows never reach the lookup",
@@ -419,7 +706,8 @@ def stage_lookup(ctx, out):
     late = noisy.year >= EVAL
     noisy.loc[late, SOURCES] = rng.integers(-1, 5, (late.sum(), 3))
     noisy.loc[late, "valid"] = rng.random(late.sum()) < 0.5
-    out.add("evaluation labels cannot reach the lookup",
+    noisy.loc[late, "kunnari"] = rng.integers(0, 2, late.sum()).astype(np.int8)
+    out.add("evaluation labels and evidence cannot reach the lookup",
             same_lookup(fit_lookup(noisy, EVAL), lookup))
     states, plays, _ = replay(shuffle=EVAL)
     swapped = build_rows(states, plays)
@@ -436,8 +724,8 @@ def stage_lookup(ctx, out):
 
 
 def stage_chains(ctx, out):
-    from .movement_chains import evaluate, summarize, track
-    from .movement_model import fit_lookup
+    from .movement_chains import compare, evaluate, summarize, track
+    from .movement_model import audit, fit_lookup
 
     rows, lookup = ctx["rows"], ctx["lookup"]
     late = rows[rows.year == EVAL]
@@ -445,8 +733,23 @@ def stage_chains(ctx, out):
     h1 = rec[(rec["base"] == 3) & (rec.s == 10) & (rec["item"] == 20)]
     out.add("chains: sampled path carries the H1 runner to third",
             len(h1) == GAMES and h1.sampled.eq(h1.truth).all() and h1.next_owners.eq(-1).all())
+    third = rec[rec["base"].eq(3)].set_index(["s", "item"]).sort_index()
+    k = third.loc[[x for x in KKEYS if x in third.index]]
+    held = third.loc[[x for x in [(4, 12), (12, 20)] if x in third.index]]
+    held = held[held.depth.eq(1)]
+    out.add("chains: kunnari batter tracked on third, then through the next play",
+            len(k) == 2 * len(KKEYS) * GAMES and k.sampled.eq(k.truth).all()
+            and k.depth.eq(0).all() and k.next_owners.eq(-1).all()
+            and len(held) == 3 * GAMES and held.sampled.eq(held.truth).all())
+    why = set(exc.reason)
+    out.add("chains: disputed evidence censors truth",
+            {f"invalid:{r}" for r in ["kunnari_unverified", "kunnari_contradicted",
+                                      "runs_exceed_departures", "technical_out"]} <= why,
+            sorted(why))
     unseen = steps[(steps.s == 1) & (steps["item"] == 6)]
     out.add("chains: unseen (1,6) is not covered", len(unseen) == 1 and not unseen.covered.any())
+    audited = track(late, lookup, 42, audit_fn=audit)[0]
+    out.add("chains: #3 audit censors no accepted row", audited.equals(rec))
     table = summarize(rec)
     a = table[(table["base"] == "all") & (table.depth == "all")].set_index("method")
     out.add("chains: sampled knows more runners than next_owners",
@@ -455,6 +758,14 @@ def stage_chains(ctx, out):
     other = track(ctx["swapped"][ctx["swapped"].year == EVAL], lookup, 42)[0]
     out.add("chains: estimates ignore evaluation labels",
             other.sampled.equals(rec.sampled) and not other.truth.equals(rec.truth))
+    old = ctx["old"]
+    before = track(old[old.year == EVAL], ctx["old_lookup"], 42)[0]
+    cmp, _ = compare(before, rec)
+    c = cmp[cmp.method.eq("sampled") & cmp.depth.eq("all")].set_index("base")
+    out.add("chains compare: the kunnari credit adds third-base units and removes none",
+            c.loc["3", "after_only"] > 0 and c.loc["all", "before_only"] == 0,
+            c[["common", "before_only", "after_only", "before_correct", "after_correct"]]
+            .to_dict("index"))
     summary, _, _ = evaluate(rows, [EVAL], fit=fit_lookup)
     out.add("chains: evaluate with #3 fit_lookup",
             set(summary.method) == {"sampled", "next_owners"})
@@ -517,6 +828,43 @@ def engine(lookup, fixtures=12, seed=0):
     )
 
 
+def kunnari_halves(compiled, old, seeds=40):
+    """Problems in the compiled kunnari halves; empty means every check held.
+
+    With the learned lookup the next batter sees the hitter on third (matchup -50 keeps him
+    there), runs equal the kunnari item's runs and no fallback is used. Zero effects give the
+    same runs and slot totals with and without tracking. Without the credit (old) the owner
+    is unknown.
+    """
+    from .conditional import identity_key
+
+    out = []
+    zero = np.zeros((3, 12, 13))
+    for moves, split, hitter, nxt, runs in KCASES:
+        base = deterministic(moves, split)
+        tilt = zero.copy()
+        tilt[2, nxt, hitter] = -50.0
+        free = 0
+        for seed in range(seeds):
+            key = identity_key(seed, 0)
+            r, t = half(base, tilt, compiled, key, seed)
+            r1, t1 = half(base, zero, compiled, key, seed)
+            r0, t0 = half(base, zero, None, 0, seed)
+            r2, t2 = half(base, tilt, old, key, seed)
+            if r != runs or t[nxt, 120:122].tolist() != [1, 1] or t[:, 132].sum():
+                out.append(f"{moves} seed {seed}: runs {r}, owner {t[nxt, 120:122]}, "
+                           f"fallback {t[:, 132].sum()}")
+            if r1 != r0 or r0 not in (runs, runs + 1) or not np.array_equal(t1[:, :116],
+                                                                            t0[:, :116]):
+                out.append(f"{moves} seed {seed}: zero effects changed the half")
+            if t2[nxt, 120:122].tolist() != [1, 0] or not t2[:, 132].sum():
+                out.append(f"{moves} seed {seed}: fallback lookup knew the owner")
+            free += r0 - runs
+        if not 0 < free < seeds:
+            out.append(f"{moves}: the runner on third never or always scored ({free})")
+    return out
+
+
 def stage_simulator(ctx, out):
     from .conditional import games, identity_key, next_owners, track_owners
     from .movement_model import fit_lookup
@@ -529,6 +877,9 @@ def stage_simulator(ctx, out):
     n, folded = fold_lookup(rows, EVAL)
     out.add("#2 fold_lookup uses #3 fit_lookup", n == len(lookup)
             and all(np.array_equal(a, b) for a, b in zip(folded, compiled)))
+    index, src, _ = compiled
+    held = [src[index[k][0]].tolist() for k in KKEYS if index[k][1] == 1]
+    out.add("compiled table holds the learned kunnari rows", held == [[0, 0, 4]] * len(KKEYS))
     early = compile_lookup(ctx["early"])
     stream = identity_key(1, 0)
 
@@ -544,6 +895,9 @@ def stage_simulator(ctx, out):
 
     out.add("engine: scoring play keeps the batter", owners(compiled, 4, 26, [12, 12, 3])
             == (True, [6, 12, 12]) and fallback(4, 26, [12, 12, 3]) == [12, 12, 12])
+    out.add("engine: kunnari keeps the hitter on third", all(
+        owners(compiled, s, i, [3, 5, 12]) == (True, [12, 12, 6]) for s, i in KKEYS)
+        and fallback(1, 54, [3, 12, 12]) == [12, 12, 12])
     draws = [tuple(owners(compiled, 3, 13, [5, 7, 12], 2, i)[1]) for i in range(3000)]
     share = draws.count((2, 12, 7)) / len(draws)
     out.add("engine: ambiguous sources sampled by the cdf",
@@ -555,11 +909,7 @@ def stage_simulator(ctx, out):
     out.add("engine: unseen transition uses next_owners",
             owners(compiled, 1, 6, [3, 12, 12]) == (False, fallback(1, 6, [3, 12, 12])))
     # Deterministic H1 half: slot 3 cannot bring slot 0 home once slot 0 is known on third.
-    base = np.ones((4, 261, 24, 125))
-    for s, item in {0: 1, 1: 10, 10: 20, 16: 24}.items():
-        base[:, :, s, :item] = 0
-    base[:, :, 20, :24] = 0
-    base[:, :, 20, 24:41] = 0.5
+    base = deterministic({0: 1, 1: 10, 10: 20, 16: 24}, {20: (24, 41)})
     tilt = np.zeros((3, 12, 13))
     tilt[2, 3, 0] = -50.0
     known, lost = [], []
@@ -573,6 +923,9 @@ def stage_simulator(ctx, out):
             all(k[:2] == (0, [1.0, 1.0]) and k[2] >= 3 for k in known), known[:2])
     out.add("engine turn: fallback fold loses the runner",
             all(x[1] == [1.0, 0.0] for x in lost) and 0 < sum(x[0] for x in lost) < 30)
+    problems = kunnari_halves(compiled, compile_lookup(ctx["old_lookup"]))
+    out.add("engine kunnari halves: learned owner on third, no duplicate score, zero-effect "
+            "identical", not problems, problems[:3])
     e = engine(lookup)
     zero = np.zeros((12, 2, 3, 12, 13))
 
@@ -606,27 +959,66 @@ def stage_simulator(ctx, out):
 
 
 def stage_events(ctx, out):
-    from .joint_advance import COLUMNS, adapt
+    from .joint_advance import COLUMNS, adapt, common, funnel
+    from .joint_advance import reasons as eligibility
     from .runner_outcomes import link, outcomes
 
-    states, plays = ctx["states"], ctx["plays"]
+    states, plays, labels = ctx["states"], ctx["plays"], ctx["labels"]
     records = outcomes(plays)
     first = plays.sort_values("sequence").drop_duplicates(KEYS)
     starts = int(first[[f"{b}_before" for b in BASES]].notna().to_numpy().sum())
     out.add("#6 one record per starting runner",
             len(records) == starts and not records.duplicated(KEYS + ["origin"]).any())
+    new = ["marker", "kunnari", "evidence", "batters", "labels"]
+    out.add("#6 round-two columns", set(new) <= set(records), sorted(set(new) - set(records)))
     linked = link(records, states)
     out.add("#6 link joins every record", linked.linked.all())
+    z = linked.merge(labels[KEYS + ["script", "reason"]].rename(columns={"reason": "row"}),
+                     on=KEYS)
+    score = z[z.script.str.startswith("HK") & z.kunnari.eq(1)]
+    runs = states.set_index(KEYS).runs
+    scored = score.groupby(KEYS).resolution.apply(lambda x: int(x.eq("score").sum()))
+    out.add("#6 no duplicate score: runner scores + kunnari = runs on kunnari plays",
+            len(scored) == 2 * 2 * GAMES * 3
+            and (scored + 1).eq(runs.reindex(scored.index)).all())
+    play = z[z.script.eq("HKC") & z.row.eq("kunnari_contradicted")]
+    contra = play[play.resolution.ne("out")]
+    changed = z[z.script.eq("HB") & z.row.eq("batter_conflict")]
+    out.add("#6 contradicted kunnari and batter changes quarantined, own outs stand",
+            len(play) == 2 * len(contra) == 2 * 3 and contra.reason.eq("kunnari_contradicted").all()
+            and len(changed) == 3 and changed.reason.eq("batter_changed").all()
+            and contra.quarantined.all() and changed.quarantined.all()
+            and changed.batters.eq(2).all())
     frame, exclusions = adapt(linked)
     kept = exclusions[exclusions.reason == "kept"].n.sum()
     out.add("#7 adapt schema", list(frame.columns[: len(COLUMNS)]) == COLUMNS
             and frame.outcome.isin([0, 1]).all() and kept == len(frame) > 0,
             exclusions.groupby("reason").n.sum().to_dict())
+    why = z[KEYS + ["origin", "script", "kunnari", "resolution"]].merge(
+        eligibility(linked), on=KEYS + ["origin"])
+    alongside = why[why.script.str.startswith("HK3") & why.kunnari.eq(1)]
+    moved = why.merge(changed[KEYS + ["origin"]], on=KEYS + ["origin"])
+    out.add("#7 keeps the verified kunnari scorer and excludes batter_changed",
+            len(alongside) == 2 * GAMES * 3 and alongside.resolution.eq("score").all()
+            and alongside.reason.eq("kept").all() and moved.reason.eq("quarantined").all()
+            and len(moved) == 3)
+    f = funnel(linked)
+    steps = f[f.sequential.notna() & ~f.step.isin(["total", "kept"])]
+    total = f[f.step.eq("total")].set_index(["year", "origin"]).sequential
+    kept_ = f[f.step.eq("kept")].set_index(["year", "origin"]).sequential
+    summed = steps.groupby(["year", "origin"]).sequential.sum() + kept_
+    contradicted = f[f.step.eq("evidence:contradicted")].overlapping.sum()
+    out.add("#7 funnel sums to total and reports contradicted evidence",
+            summed.reindex(total.index).eq(total).all() and contradicted == len(play),
+            f[f.step.eq("kept")].sequential.sum())
+    same, report = common(frame, frame)
+    out.add("#7 common rows with itself", same.equals(frame)
+            and report.common.sum() == len(frame) and not report.only_other.any())
 
 
 STAGES = [
     ("extract #1", stage_extract),
-    ("audit #4", stage_audit),
+    ("audit #4/#3", stage_audit),
     ("lookup #3", stage_lookup),
     ("chains #5", stage_chains),
     ("simulator #2", stage_simulator),

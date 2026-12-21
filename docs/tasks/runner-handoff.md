@@ -30,33 +30,59 @@ Start by reading this queue. Complete the highest priority unfinished item first
 ## Implementation
 
 `tests/test_runner_handoff.py` runs on this branch alone. It checks the shared contract on the
-bundled fixture rows, hand-built lookups and compiled arrays. It also checks that the synthetic
-replay is internally consistent and that the command reports missing modules, APIs and failed
-stages as failures (exit 2 or 1, never 0). It imports no sibling module.
+bundled fixture rows, hand-built lookups and compiled arrays, and the read-back comparison
+`same_rows` (int32 written, int64 read; negative controls for changed values, lossy casts,
+floats, missing values, booleans, row order and labels). It also checks that the synthetic
+replay is internally consistent, that its kunnari markers are aligned as intended, and that the
+command reports missing modules, APIs and failed stages as failures (exit 2 or 1, never 0). It
+imports no sibling module.
 
 `python -m pesisresearch.runner_integration [--events]` is the explicit integration check. It
 imports the sibling modules only after checking that each required module, function and
-parameter exists. It builds a synthetic replay in memory: 2021–22 for training and 2023 for
-evaluation, with a scoring two-play appearance, ambiguous sources, terminal clears, sparse and
-unseen keys, and invalid labels. It then runs these stages:
+parameter exists (including `validate_assignment(kunnari=, technical=)`, `reason(kunnari=)`,
+`build_rows(credit=)` and `track(audit_fn=)`). It builds a synthetic replay in memory: 2021–22
+for training and 2023 for evaluation. Besides the round-1 halves (scoring two-play appearance,
+ambiguous sources, terminal clears, sparse and unseen keys, invalid labels), every game has six
+kunnari halves: (0,29), (3,62) and (1,54) with `löi kunnarin!` aligned to the batter, each
+followed by a next batter who either leaves the hitter on third or brings him home. The first
+game of each season adds unaligned, missing and contradicted kunnari evidence, an ordinary
+technical out (1,9), the impossible (0,9,[4,0,0]) with and without a technical action, and a
+batter change inside an appearance. Validity comes from #1 only. The expected labels are
+used for comparison and never enter the pipeline. Stages:
 
-- #1 extraction: label recovery, order invariance and a CSV round trip readable by #3, #5 and #2.
-- #4 audit, with a cross-check against the #3 legality guard.
-- #3 lookup: support, ambiguity and fallback keys.
-- Leakage checks. Perturbing evaluation labels, or re-extracting altered evaluation replays,
-  leaves the lookup unchanged. Perturbing training labels changes it.
-- #5 chains.
-- #2 compile_lookup, fold_lookup and track_owners: scoring, ambiguity, terminal, missing key and
-  unseen key.
-- A deterministic `turn` half in which the lookup changes a real outcome.
-- A zero-effect placebo. `games` and `synchronized` scores are identical to the original path
-  under matched seeds.
+- #1 extraction: labels, reasons and evidence columns recovered, verified kunnari only with a
+  batter-aligned marker, item runs equal to replay runs, order invariance, `compare` and
+  `transitions` against `credit=False`, `batter_conflicts`, and a CSV round trip readable by
+  #3, #5 and #2 (integral columns compared after type, range and missing-value checks).
+- #4/#3 audit: #1 validity, #4 `validate_assignment` and #3 `reason` agree on every row decided
+  by accounting (raw sources with each row's own evidence). (0,9,[4,0,0]) is rejected by all
+  three, and with a technical action it becomes `technical_out`/`technical_review`. #4 and #3
+  agree on every complete tuple with kunnari 0 and 1. The `prefilter` finds no potential false
+  exclusions, and hand-accepting the disputed rows is caught by both.
+- #3 lookup: support, ambiguity and fallback keys. The learned kunnari keys hold only
+  [0,0,4], and they disappear without the credit. Leakage checks: perturbing evaluation labels
+  or evidence, or re-extracting altered evaluation replays, leaves the lookup unchanged, while
+  perturbing training labels changes it.
+- #5 chains: the kunnari batter is tracked on third and through the next play, disputed rows
+  censor truth, #3 `audit` as `audit_fn` censors no accepted row, and `compare` against the
+  `credit=False` export adds third-base units and removes none.
+- #2: compile_lookup, fold_lookup and track_owners (scoring, kunnari, ambiguity, terminal,
+  missing and unseen keys). Deterministic `turn` halves on the learned kunnari keys: the next
+  batter sees the hitter on third, runs equal the accepted items' runs (no duplicate score),
+  no fallback is used, and zero effects are identical with and without tracking. The fallback
+  lookup loses the hitter. A zero-effect placebo: `games` and `synchronized` scores are
+  identical to the original path under matched seeds.
 
-`--events` adds a schema smoke check of #6 `outcomes`/`link` into #7 `adapt`, kept apart from
-the simulator. The command writes no files.
+`--events` adds #6 `outcomes`/`link` into #7 `adapt`, `reasons`, `funnel` and `common`, kept
+apart from the simulator. It checks the round-two columns, that runner scores plus the
+kunnari equal the runs on kunnari plays, that contradicted kunnari and batter changes are
+quarantined (own outs stand), that the verified kunnari scorer is kept and batter_changed
+excluded, and that the funnel sums to its total. The command writes no files outside a
+temporary directory.
 
 Exit codes: 0 `INTEGRATION PASSED`, 1 a failed check (later stages are skipped), 2 missing
-implementations (nothing runs). `NOTE` lines report contract divergences between siblings. They
-are not counted as passes.
+implementations (nothing runs). `NOTE` lines report how each rejection maps across #1, #4 and
+#3. They are not counted as passes.
 
-See [the local validation runbook](../runner-runbook.md) for the private-data sequence.
+See [the local validation runbook](../runner-runbook.md) for the private-data sequence and the
+archive diagnostics.

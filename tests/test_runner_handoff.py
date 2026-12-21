@@ -4,7 +4,9 @@ import importlib.util
 import io
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 import numpy as np
 import pandas as pd
@@ -20,7 +22,7 @@ FIXTURE = [
     dict(year=2023, game_id=6, s=17, item=24, src1=0, src2=0, src3=0, valid=True),
 ]
 SIBLINGS = [
-    "movement_rows", "movement_checks", "movement_model", "movement_chains", "runner_tracking",
+    "movement_rows", "batter_conflicts", "movement_checks", "movement_model", "movement_chains", "runner_tracking",
     "runner_outcomes", "joint_advance", "runner_memory", "simulation_precision",
 ]
 
@@ -128,7 +130,13 @@ class ReplayTests(unittest.TestCase):
         labels = self.labels
         self.assertEqual(ri.check_rows(labels), [])
         self.assertFalse(labels.duplicated(ri.KEYS).any())
-        self.assertEqual(int((~labels.valid).sum()), 4)
+        invalid = labels[~labels.valid].groupby("reason").size().to_dict()
+        self.assertEqual(invalid, {
+            "missing_actors": 2, "unknown_runner": 2, "kunnari_unverified": 3,
+            "runs_exceed_departures": 3, "kunnari_contradicted": 3, "outs_exceed_departures": 3,
+            "technical_out": 3, "batter_conflict": 3,
+        })
+        self.assertTrue(labels.reason[labels.valid].eq("ok").all())
         for key in [(0, 1), (1, 10), (10, 20), (20, 24), (4, 26), (3, 13)]:
             n = ((labels.s == key[0]) & (labels["item"] == key[1]) & labels.valid
                  & (labels.year < ri.EVAL)).sum()
@@ -160,12 +168,57 @@ class ReplayTests(unittest.TestCase):
             self.assertTrue((g.s.iloc[1:].to_numpy() == g.t.iloc[:-1].to_numpy()).all())
 
     def test_actors_are_participants(self):
+        unaligned = 0
         for row in self.plays.itertuples(index=False):
             names = [int(x) for x in row.actors.split(",") if x]
             before = {getattr(row, f"{b}_before") for b in ri.BASES}
             self.assertTrue(set(names) <= before | {row.batter})
-            if row.actions:
-                self.assertEqual(len(row.actions.split("|")), len(names))
+            actions = [a for a in row.actions.split("|") if a not in ("technical", "")]
+            if row.actions and len(actions) != len(names):
+                unaligned += 1
+                self.assertEqual(actions[0], ri.KUNNARI)
+        self.assertEqual(unaligned, 3)
+
+    def test_kunnari_markers(self):
+        # Every marker is a named action; verified ones are aligned to the play's batter.
+        p = self.plays.merge(self.labels[ri.KEYS + ["evidence", "script"]], on=ri.KEYS)
+        marked = p[p.actions.str.contains(ri.KUNNARI, regex=False)]
+        self.assertEqual(marked.evidence.value_counts().to_dict(),
+                         {"kunnari": 54, "unaligned": 3, "contradicted": 3})
+        for row in marked.itertuples(index=False):
+            pairs = dict(zip(row.actions.split("|"), row.actors.split(",")))
+            if row.evidence == "kunnari":
+                self.assertEqual(int(pairs[ri.KUNNARI]), row.batter)
+                self.assertEqual(row.third_after, row.batter)
+            if row.evidence == "contradicted":
+                self.assertNotEqual(int(pairs[ri.KUNNARI]), row.batter)
+        k = self.labels[self.labels.kunnari.eq(1)]
+        self.assertEqual(sorted(set(zip(k.s, k["item"]))), [(0, 29), (1, 54), (3, 62)])
+        self.assertTrue((k[ri.SOURCES].to_numpy() == [0, 0, 4]).all())
+        self.assertTrue(k.valid.all())
+        # Enough earlier-season support for min_support 5 at every key of the engine halves.
+        past = self.labels[self.labels.valid & (self.labels.year < ri.EVAL)]
+        n = past.groupby(["s", "item"]).size()
+        for moves, split, *_ in ri.KCASES:
+            keys = list(moves.items()) + [(s, i) for s, f in split.items() for i in f]
+            for key in keys:
+                self.assertGreaterEqual(n.get(key, 0), 5, key)
+
+    def test_disputed_rows_keep_raw_sources(self):
+        labels = self.labels
+        bad = labels[labels.reason.isin(ri.COUNTED)]
+        self.assertTrue((bad[ri.SOURCES] == -1).all(axis=None))
+        raw = set(zip(bad.reason, bad.s, bad["item"], map(tuple, bad[ri.RAW].to_numpy())))
+        self.assertEqual(raw, {
+            ("kunnari_unverified", 0, 29, (0, 0, 4)),
+            ("runs_exceed_departures", 0, 29, (0, 0, 4)),
+            ("kunnari_contradicted", 3, 62, (0, 0, 4)),
+            ("outs_exceed_departures", 0, 9, (4, 0, 0)),
+            ("technical_out", 0, 9, (4, 0, 0)),
+        })
+        self.assertTrue(labels.technical[labels.reason.eq("technical_out")].all())
+        tech = labels[labels.script.eq("HT") & labels.technical]
+        self.assertEqual(set(zip(tech.s, tech["item"], tech.valid)), {(1, 9, True)})
 
     def test_shuffle_changes_one_season_labels_only(self):
         states, plays, labels = ri.replay(shuffle=ri.EVAL)
@@ -176,10 +229,82 @@ class ReplayTests(unittest.TestCase):
         again = ri.replay()
         pd.testing.assert_frame_equal(again[1], self.plays)
 
-    def test_probe_half(self):
+    def test_extra_half(self):
         _, _, labels = ri.replay(years=(2022,), games=1, extra=[ri.HC])
-        row = labels[(labels.s == 0) & (labels["item"] == 9)]
-        self.assertEqual(row[ri.SOURCES].values.tolist(), [[4, 0, 0]])
+        row = labels[(labels.s == 0) & (labels["item"] == 9) & labels.script.eq("")]
+        self.assertEqual(row[ri.RAW].values.tolist(), [[4, 0, 0]])
+        self.assertEqual(row.reason.tolist(), ["outs_exceed_departures"])
+
+    def test_engine_cases_follow_replay(self):
+        # The deterministic engine halves visit legal labelled transitions only.
+        keys = set(zip(self.labels.s, self.labels["item"]))
+        for moves, split, hitter, nxt, runs in ri.KCASES:
+            base = ri.deterministic(moves, split)
+            self.assertEqual(base.shape, (4, 261, 24, 125))
+            for s, item in moves.items():
+                self.assertIn((s, item), keys)
+                self.assertEqual(int(np.searchsorted(base[0, 0, s], 0.3, side="right")), item)
+            (s, (fail, success)), = split.items()
+            self.assertEqual(int(np.searchsorted(base[0, 0, s], 0.7, side="right")), success)
+            self.assertEqual(fail // 25, 0)
+            self.assertEqual(success // 25, 1)
+            self.assertEqual(nxt, hitter + 1)
+            self.assertIn(runs, (1, 2))
+
+
+class RoundTripTests(unittest.TestCase):
+    """Integer width differs by platform; everything else must survive exactly."""
+
+    def setUp(self):
+        frame = pd.DataFrame(FIXTURE).assign(kunnari=0, evidence="none", reason="ok")
+        self.rows = frame.astype({c: np.int32 for c in ["year", "game_id", "item"]})
+        self.rows["kunnari"] = self.rows.kunnari.astype(np.int8)
+
+    def test_int32_written_int64_read(self):
+        self.assertEqual(self.rows["item"].dtype, np.int32)
+        wide = self.rows.astype({c: np.int64 for c in ["year", "game_id", "item", "kunnari"]})
+        self.assertFalse(wide.equals(self.rows))  # the strict comparison that failed
+        self.assertEqual(ri.same_rows(self.rows, wide), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.csv"
+            self.rows.to_csv(path, index=False)
+            back = pd.read_csv(path)
+        self.assertEqual(back["item"].dtype, np.int64)
+        self.assertEqual(ri.same_rows(self.rows, back), [])
+        self.assertEqual(ri.same_rows(back, self.rows), [])
+
+    def test_negative_controls(self):
+        wide = self.rows.astype({"item": np.int64})
+        changed = wide.copy()
+        changed.loc[2, "item"] = 14
+        self.assertIn("item: values differ in 1 rows", ri.same_rows(self.rows, changed))
+        big = wide.assign(game_id=wide.game_id.astype(np.int64) + 2**40)
+        lossy = big.astype({"game_id": np.int32})  # wraps silently
+        self.assertTrue(ri.same_rows(big, lossy))
+        self.assertEqual(ri.same_rows(big, big.astype({"game_id": "Int64"})), [])
+        cases = {
+            "float": wide.astype({"item": float}),
+            "non-integer": wide.assign(item=wide["item"] + 0.5),
+            "nan": wide.assign(item=wide["item"].where(wide.index != 1)),
+            "nullable missing": wide.astype({"item": "Int64"}).assign(
+                item=lambda x: x["item"].where(x.index != 1)),
+            "out of range": wide.assign(item=wide["item"] + 125),
+            "negative source": wide.assign(src2=wide.src2 - 2),
+            "bool as int": wide.assign(valid=wide.valid.astype(int)),
+            "flipped flag": wide.assign(valid=~wide.valid),
+            "row order": wide.iloc[::-1],
+            "fewer rows": wide.iloc[1:],
+            "missing column": wide.drop(columns="src3"),
+            "source label": wide.assign(evidence="kunnari"),
+            "reason": wide.assign(reason=["ok"] * 5 + ["passing"]),
+            "uint64 overflow": wide.assign(game_id=np.full(6, 2**63, np.uint64)),
+        }
+        for name, other in cases.items():
+            self.assertTrue(ri.same_rows(self.rows, other), name)
+        self.assertTrue(ri.same_rows(self.rows.astype({"s": float}), wide))
+        # Integral floats are rejected too: the type check comes before any cast.
+        self.assertTrue(ri.same_rows(wide.astype({"year": float}), wide))
+        self.assertIn("valid: dtypes", ri.same_rows(self.rows, cases["bool as int"])[0])
 
 
 class CommandTests(unittest.TestCase):
