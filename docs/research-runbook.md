@@ -142,3 +142,4 @@ See [matched results](studies/ability.md) and [reproduction steps](studies/abili
 
 For sampled runners, see [historical runner validation](studies/runner-validation.md)
 and [joint player abilities and team defense](studies/joint-matches.md).
+Then check [independent seeds and separate first-base attempts and success](studies/first-attempt.md).

@@ -102,6 +102,7 @@ def run(
     policy=None,
     attempt=False,
     exclude_rotation=False,
+    separate_first=False,
 ):
     out = Snapshot(label)
     cfg = out.config["research"]
@@ -165,6 +166,10 @@ def run(
         if target_base > 1:
             a = credit_tables(historical(first_tags), train, inputs[3])
             extra = tuple(np.concatenate([x, y], axis=2) for x, y in zip(a, extra))
+            if separate_first:
+                # Slots 6:9 of the intercept table hold the unconfirmed CDF.
+                other = credit_tables(historical(first_tags), train, inputs[3], attempt=True)[0]
+                extra = (np.concatenate([extra[0], other], axis=2), *extra[1:])
         obs = tagged[tagged.year == year].copy()
         idx = q.year.eq(year).to_numpy()
         batch = q[idx].copy()
