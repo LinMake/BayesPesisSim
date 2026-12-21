@@ -22,8 +22,8 @@ FIXTURE = [
     dict(year=2023, game_id=6, s=17, item=24, src1=0, src2=0, src3=0, valid=True),
 ]
 SIBLINGS = [
-    "movement_rows", "batter_conflicts", "movement_checks", "movement_model", "movement_chains", "runner_tracking",
-    "runner_outcomes", "joint_advance", "runner_memory", "simulation_precision",
+    "movement_rows", "batter_conflicts", "movement_checks", "movement_model", "movement_chains",
+    "runner_tracking", "runner_outcomes", "joint_advance", "runner_memory", "simulation_precision",
 ]
 
 
