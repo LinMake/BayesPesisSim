@@ -273,6 +273,35 @@ def first_draw(extra, r, j, outs, q, u, a):
 
 
 @njit(cache=True)
+def sequence_band(appearance):
+    """Separate the first three appearances, then 4–6 and 7+."""
+    return appearance if appearance < 3 else (3 if appearance < 6 else 4)
+
+
+@njit(cache=True)
+def inning_choice(row, timing, share, u):
+    """Adjust call odds and reweight available joker slots conditional on calling."""
+    if timing == 1 and share[0] == 1 and share[1] == 1 and share[2] == 1:
+        return np.searchsorted(row, u, side="right")
+    call = row[2] * timing
+    call /= 1 - row[2] + call
+    if u >= call:
+        return 3
+    a = row[0] * share[0]
+    b = (row[1] - row[0]) * share[1]
+    c = (row[2] - row[1]) * share[2]
+    draw = u / call * (a + b + c)
+    return 0 if draw < a else (1 if draw < a + b else 2)
+
+
+@njit(cache=True)
+def out_accept(policy, inning, band, slot, state, item):
+    if policy is None or inning != 0:
+        return 1.0
+    return policy[0][band, slot // 3, state, int(item % 25 // 8 > state // 8)]
+
+
+@njit(cache=True)
 def turn(
     base,
     joker,
@@ -294,6 +323,7 @@ def turn(
     matchup=None,
     tracking=None,
     key=0,
+    inning_policy=None,
 ):
     intercept, slope, confirmed, rate = extra
     state = 0
@@ -310,11 +340,21 @@ def turn(
     owners = np.full(3, 12, np.int64)
     scratch = np.empty(3, np.int64)
     for appearance in range(150):
+        band = sequence_band(appearance)
+        prior_cursor = cursor
+        anchored = regular > 0
         jumped = 0
         before = used
         slot = -1
         u = np.random.random()
-        if available and used:
+        if inning_policy is not None:
+            pos = state + 24 * used
+            idx = inning_choice(joker[pos, cursor], inning_policy[2][inning, pos, cursor],
+                                inning_policy[3][inning, pos, cursor], u)
+            if idx < 3 and not used & (1 << idx):
+                slot = 9 + idx
+                used |= 1 << idx
+        elif available and used:
             idx = available_choice(joker[state, cursor], used, u)
             if idx >= 0:
                 slot = 9 + idx
@@ -346,6 +386,8 @@ def turn(
                     # regulation innings. Joker selection has already happened.
                     if skip.shape[0] == 6 and appearance == 0 and 0 < inning < 4:
                         cutoff = skip[2 + inning, cursor, idx]
+                    if inning_policy is not None and anchored:
+                        cutoff = inning_policy[1][inning, state // 8, cursor, idx]
                     if (
                         pressure is not None
                         and opening
@@ -433,7 +475,7 @@ def turn(
                 totals[slot, 117 + 2 * b] += owners[b] < 12
             while np.random.random() >= skill[slot, state, item] * advance_accept(
                 delta, mask, item
-            ):
+            ) * out_accept(inning_policy, inning, band, slot, state, item):
                 u = np.random.random()
                 # Retry the same proposal, including its runner identity.
                 if hold != 0 or pick != 0:
@@ -524,8 +566,25 @@ def turn(
                     totals[regular, 138] += jumped > 0
                     totals[regular, 139] += jumped
             regular += 1
+        elif inning_policy is not None and slot < 9:
+            regular += 1
         # Optional regulation counters. No extra random draws.
-        if matchup is not None and totals.shape[1] == 155:
+        if inning_policy is not None:
+            row = totals[slot]
+            i = 155 + 10 * (5 * inning + band)
+            added = item % 25 // 8 - state // 8
+            row[i] += 1
+            row[i+1] += state < 8
+            row[i+2] += state < 8 and added > 0
+            row[i+3] += added > 0
+            row[i+4] += added
+            row[i+5] += item % 25 == 24
+            row[i+6] += item // 25
+            row[i+7] += state % 8 == 0
+            if anchored and slot < 9 and state % 8 == 0:
+                row[i+8] += 1
+                row[i+9] += slot != prior_cursor
+        if matchup is not None and totals.shape[1] >= 155:
             row = totals[slot]
             row[133] += 1
             row[134] += state % 8 == 1
@@ -628,6 +687,7 @@ def games(
     matchups=None,
     tracking=None,
     skip_decided=False,
+    inning_policy=None,
 ):
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation.
 
@@ -656,6 +716,10 @@ def games(
             width = 163
         if matchups.shape[-1] == 40:
             width = 155
+    if inning_policy is not None:
+        if width != 155 or choices is None or audit != 2 or rule != 2:
+            raise ValueError("Inning policy requires the tracked FourthOpen branch")
+        width = 355
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
@@ -725,6 +789,7 @@ def games(
                                 None if matchups is None else matchups[k, side],
                                 tracking,
                                 key,
+                                inning_policy,
                             )
                             if side:
                                 j = cursor

@@ -41,6 +41,7 @@ def synchronized(
     matchups=None,
     tracking=None,
     skip_decided=False,
+    inning_policy=None,
 ):
     """Split only at fixture boundaries. Preserve the seed range used by matched.py."""
     year = seed - 42
@@ -76,6 +77,7 @@ def synchronized(
             None if matchups is None else matchups[ix],
             tracking,
             skip_decided,
+            inning_policy,
         )
 
     with ThreadPoolExecutor(max_workers=4) as executor:
