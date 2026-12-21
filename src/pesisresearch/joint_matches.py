@@ -78,6 +78,11 @@ def table(name, baseline, models, ids, arms, opponents):
 
 
 class JointMatches(RunnerTracking):
+    offset = 0
+
+    def matchup_table(self, name):
+        return table(name, self.tilt("Run2"), self.models, self.ids, self.pitchers, self.opponents)
+
     def rates(self, out, methods, history, q):
         result = super().rates(out, methods, history, q)
         out.config["research"].update(
@@ -136,15 +141,14 @@ class JointMatches(RunnerTracking):
             year = seed - 42
             if self.year != year:
                 self.prepare(year)
-            effects = table(
-                name, self.tilt("Run2"), self.models, self.ids, self.pitchers, self.opponents
-            )
+            effects = self.matchup_table(name)
             choices = self.tables["Player"].cumsum(-1).reshape(-1, 2, 192, 9, 3)
             scores, slots = synchronized(
                 n,
                 seed,
                 *args,
                 target=4,
+                offset=self.offset,
                 choices=choices,
                 audit=2,
                 skills=self.skills,

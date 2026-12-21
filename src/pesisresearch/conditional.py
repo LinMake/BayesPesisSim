@@ -212,6 +212,28 @@ def proposal_rate(probs, matchup, slot, outs, runner):
 
 
 @njit(cache=True)
+def first_draw(extra, r, j, outs, q, u, a):
+    """Keep the original destination distribution within each recorded class."""
+    intercept, slope, confirmed, _ = extra
+    c = confirmed[r, j, outs]
+    if a < 0 or a == c:
+        return choose(intercept[r, j, outs], slope[r, j, outs], q, u)
+    # Original CDF = c * conditional(q) + (1-c) * other.
+    # Replacing c with a preserves the empirical joint run and base transitions.
+    weight = a / c
+    left, right = 0, 124
+    while left < right:
+        mid = (left + right) // 2
+        old = intercept[r, j, outs, mid] + q * slope[r, j, outs, mid]
+        other = intercept[r, j, 6 + outs, mid]
+        if u < other + weight * (old - other):
+            right = mid
+        else:
+            left = mid + 1
+    return left
+
+
+@njit(cache=True)
 def turn(
     base,
     joker,
@@ -322,16 +344,27 @@ def turn(
         r = slot // 3
         u = np.random.random()
         use_first = False
+        chance = -1.0
         # Three columns per intervention, ordered by base mask and then outs.
         if state % 8 == 1 or (probs.shape[1] == 6 and state % 8 == target):
             outs = state // 8 + 3 * int(state % 8 != 1)
             q = proposal_rate(probs, matchup, slot, outs, owners[0])
             use_first = state % 8 == 1 and q >= 0
+            if use_first and matchup is not None and matchup.shape[2] == 91:
+                # Three blocks of 13 owners each, indexed by outs.
+                key_index = 13 + 13 * outs + owners[0]
+                value = matchup[0, slot, key_index]
+                # Negative entries encode a runner log-odds adjustment to HB3.
+                if value < 0:
+                    q = q / (q + (1.0 - q) * (-value))
+                else:
+                    q = value
+                chance = matchup[0, slot, key_index + 39]
             if q < 0:
                 q = rate[r, j, outs]
                 item = np.searchsorted(base[r, j, state], u, side="right")
             else:
-                item = choose(intercept[r, j, outs], slope[r, j, outs], q, u)
+                item = first_draw(extra, r, j, outs, q, u, chance)
             if outs >= probs.shape[1] - 3:
                 totals[slot, 0] += 1
                 totals[slot, 1] += q if attempt else confirmed[r, j, outs]
@@ -354,12 +387,7 @@ def turn(
                 u = np.random.random()
                 # Retry the same proposal, including its runner identity.
                 if use_first:
-                    item = choose(
-                        intercept[r, j, state // 8],
-                        slope[r, j, state // 8],
-                        q,
-                        u,
-                    )
+                    item = first_draw(extra, r, j, state // 8, q, u, chance)
                 else:
                     item = np.searchsorted(base[r, j, state], u, side="right")
         if pressure is not None and inning < 4:
