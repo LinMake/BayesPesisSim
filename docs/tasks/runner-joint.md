@@ -30,10 +30,43 @@ Module: `src/pesisresearch/joint_advance.py`. Tests: `tests/test_runner_joint.py
   against revision 53b3f4b of research/runner-outcomes) to the frame. Used columns: game_id,
   period, inning, turn, appearance, origin, runner, resolution, quarantined, isolated, linked,
   year, outs (states), slot, state_batter (falls back to the replay `batter`), pitcher, opp and
-  usable. advance and score map to 1, out and wound to 0. Rows are excluded in this order and
-  counted by year, origin and reason: not_linked, not_usable, multi_runner, quarantined,
-  unresolved, hold, batter_mismatch (states and replay batter differ), missing_id,
-  invalid_context. `kept` counts the retained rows. Unknown resolutions or duplicate keys raise.
+  usable. advance and score map to 1, out and wound to 0. Rows are excluded in this order
+  (`REASONS`) and counted by year, origin and reason: not_linked, not_usable, multi_runner,
+  quarantined, flagged, unresolved, hold, batter_mismatch (states and replay batter differ),
+  missing_id, invalid_context. `kept` counts the retained rows. Unknown resolutions or duplicate
+  keys raise.
+* Robustness to export changes (research/runner-outcomes 9666902 and later): extra columns are
+  ignored. `marker`, `kunnari`, `evidence`, `labels` and `batters` are known audit columns. A
+  runner scoring alongside a verified kunnari (`kunnari` = 1, resolution score) is an accepted
+  play and is kept; contradicted kunnari evidence and batter-ID changes reach the adapter as
+  quarantined (reasons kunnari_contradicted, batter_changed). Conservatively, `flagged` also
+  excludes (a) any row with `batters` > 1, (b) a labelled row with a non-empty `reason` and
+  (c) any set value in an unknown column whose name matches `FLAG` (quarantin, ambig, flag,
+  conflict, suspect, chang, mismatch, attribut, kunnari, warn): True, nonzero, or a non-empty
+  string other than false/0/none. On an export without such columns `flagged` is zero, so the
+  baseline eligibility set is unchanged.
+* `funnel(records)` explains the eligible sample by year and origin as a long table: year,
+  origin, step, sequential, overlapping, remaining. Steps are total, each `REASONS` check, kept.
+  `sequential` is the number removed at that step after all earlier ones (it sums to total);
+  `overlapping` is the number failing that check irrespective of order, e.g. a hold that is also
+  multi-runner counts under multi_runner sequentially but under both overlapping; `remaining`
+  is what is left. Breakdown rows with NaN sequential follow their step: `flagged:<column>`,
+  `quarantined:<reason>` and `unresolved:<reason>` (export `reason`), and after kept
+  `evidence:unaligned` / `evidence:contradicted` (all rows of appearances with that kunnari
+  evidence). `reasons(records)` gives the per-record first failing reason.
+* Why second and third are small (expectation, to be confirmed by `funnel.csv`): only isolated
+  starts (occupancy exactly one base) are kept. A runner on second or third often starts with
+  another runner behind him, so many second/third records should leave at multi_runner, then at
+  hold and unresolved.
+* `common(frame, other)` restricts an adapted frame to rows also present in `other` (a second
+  adapted export, e.g. before/after a #6 change, or a key list), keyed by game_id, period,
+  inning, turn, appearance, origin (`ROW`). Training and test rows both come from the
+  intersection, so two exports are scored on identical eligible rows. It returns (frame, report);
+  the report per year and origin has export, other, common, only_export, only_other and, when
+  `other` carries them, outcome_changed and batter_id_changed on common rows. With the export
+  AFTER and other BEFORE, only_export rows enter and only_other rows leave.
+  `transitions(records, other)` crosstabs each record's reason in both raw exports
+  (year, origin, reason_export, reason_other, n; "absent" if missing on one side).
   Only isolated starts are kept, so the eligibility set and 36-cell context match
   `matchups.examples`; occupancy of other bases is not modelled. The module never imports the
   sibling and reads the export only in `main`.
@@ -71,7 +104,19 @@ $env:PYTHONPATH = "src"; python -m pesisresearch.joint_advance --export <OUTPUT>
 ```
 
 This writes a new `JointAdvance_<stamp>` research snapshot (or plain CSVs with `--out DIR`;
-`--no-marginal` skips the comparison):
+`--no-marginal` skips the comparison).
+
+Common eligible rows, e.g. after a runner-outcomes change: run each export against the other,
+
+```powershell
+$env:PYTHONPATH = "src"; python -m pesisresearch.joint_advance --export <AFTER>/outcomes.parquet --common-with <BEFORE>/outcomes.parquet --first 2023 --last 2026
+$env:PYTHONPATH = "src"; python -m pesisresearch.joint_advance --export <BEFORE>/outcomes.parquet --common-with <AFTER>/outcomes.parquet --first 2023 --last 2026
+```
+
+`--common-with` also accepts a parquet or CSV key list with the six `ROW` columns. Both runs
+fit and score on the same rows; their metrics differ only through labels and IDs.
+
+Outputs:
 
 * `metrics.csv`: year (fold or "all"), origin, model, n, positives, log_loss, brier, auc, ece,
   accuracy, predicted, observed, intercept, slope.
@@ -82,6 +127,26 @@ This writes a new `JointAdvance_<stamp>` research snapshot (or plain CSVs with `
   unseen_pitcher, unseen_opp (fractions of test rows).
 * `effects.csv`: field, id, effect, sd, n, year, origin (full model, each fold).
 * `skipped.csv`: year, origin, n, reason. `exclusions.csv`: year, origin, reason, n.
+* `funnel.csv`: year, origin, step, sequential, overlapping, remaining (of `--export`).
+* With `--common-with`: `common.csv` (year, origin, export, other, common, only_export,
+  only_other[, outcome_changed, batter_id_changed]); with a second export also
+  `transitions.csv` (year, origin, reason_export, reason_other, n). All metrics then refer to
+  the common rows only.
 * `report.md` and `manifest.json`.
 
-Historical results are pending. The 2023-26 folds are exploratory.
+## Provisional historical baseline
+
+Recorded from the owner's run on the private archive (PR #7 comment, run on PR head 23955f3,
+before the funnel, flags and common-row support). Provisional; nothing was retuned against it
+(priors, models, folds and eligibility are unchanged; on exports without new flag columns the
+eligible set is identical).
+
+* The adapter accepted 46,811 rows across 2021–26.
+* Held-out 2023–26 counts by starting base were 28,207 / 2,028 / 1,218.
+* Pooled full joint vs marginal log loss was 0.662804 vs 0.665844 on first, 0.625269 vs
+  0.628275 on second, and 0.664944 vs 0.673557 on third.
+
+These are event outcomes only. No match improvement or significance is established. The smaller
+second and third samples are expected to come mainly from the isolation requirement;
+`funnel.csv` gives the counts (not yet run on the archive). After the runner-outcomes changes (kunnari attribution, batter-ID changes) compare
+the two exports with `--common-with` before reading any difference as a model effect.
