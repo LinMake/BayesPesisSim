@@ -12,6 +12,7 @@ import pandas as pd
 from pesisresearch.conditional import next_owners
 from pesisresearch.movement_chains import (
     COLUMNS,
+    compare,
     conservative,
     evaluate,
     half_seed,
@@ -205,6 +206,7 @@ class ChainTests(unittest.TestCase):
         # The CLI imports the sibling estimate module at run time. Stub it here.
         stub = types.ModuleType("pesisresearch.movement_model")
         stub.fit_lookup = fit
+        stub.audit = lambda frame: pd.Series("complete", index=frame.index)
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), patch.dict(
             sys.modules, {"pesisresearch.movement_model": stub}
         ):
@@ -213,6 +215,143 @@ class ChainTests(unittest.TestCase):
             main([str(path), "--out", tmp, "--years", "2023", "--min-support", "1"])
             out = pd.read_csv(Path(tmp) / "chains.csv")
             assert out.eligible.max() == 12 and (Path(tmp) / "steps.csv").exists()
+            main([str(path), "--before", str(path), "--out", tmp, "--years", "2023"])
+            table = pd.read_csv(Path(tmp) / "compare.csv")
+            assert (table.before_only == 0).all() and (table.after_only == 0).all()
+            assert (table.common == table.after_eligible).all()
+            assert (Path(tmp) / "before_chains.csv").exists()
+            flows = pd.read_csv(Path(tmp) / "flows.csv")
+            assert set(flows.before) == {"correct"} and flows.n.sum() == 24
+
+    def test_kunnari_chain(self):
+        # The batter scores a kunnari and stays on third, then holds, then scores from third.
+        rec, exc, steps = track(rows(*KUNNARI), SUPPORTED)
+        assert len(exc) == 0 and steps.covered.all() and len(rec) == 5
+        third = at(rec, 0, 3)
+        assert third.truth == 0 and third.sampled == 0 and third.depth == 0
+        third = at(rec, 1, 3)
+        assert third.truth == 0 and third.sampled == 0 and third.depth == 1
+        # next_owners abstains on any scoring item and carries the abstention.
+        assert third.next_owners == -1 and at(rec, 1, 1).next_owners == 1
+        # Once he has scored from third his token appears nowhere.
+        last = rec[rec.appearance == 2]
+        assert sorted(last.base) == [1, 2] and not (last[["truth", "sampled"]] == 0).any(axis=None)
+        assert at(rec, 2, 2).truth == 1 and at(rec, 2, 2).sampled == 1
+        table = summarize(rec)
+        row = table[table.base.eq("3") & table.depth.eq("all")].set_index("method")
+        assert row.loc["sampled", "correct"] == 2 and row.loc["next_owners", "unknown"] == 2
+
+    def test_kunnari_missing_key(self):
+        lookup = {k: v for k, v in SUPPORTED.items() if k != (0, 29)}
+        rec, _, _ = track(rows(*KUNNARI), lookup)
+        assert at(rec, 0, 3).sampled == -1 and not at(rec, 0, 3).covered
+        # Covered next play: the abstention is carried, never repaired from truth.
+        third = at(rec, 1, 3)
+        assert third.truth == 0 and third.sampled == -1 and third.covered
+        table = summarize(rec)
+        row = table[table.method.eq("sampled") & table.depth.eq("all")].set_index("base")
+        assert row.loc["3", ["eligible", "unknown", "correct", "wrong"]].tolist() == [2, 2, 0, 0]
+        assert row.loc["3", "uncovered_unknown"] == 1 and row.loc["3", "covered"] == 1
+        assert row.loc["all", ["eligible", "correct", "unknown"]].tolist() == [5, 3, 2]
+        assert row.loc["all", "uncovered_unknown"] == 1
+
+    def test_truth_never_repairs(self):
+        games = pd.concat(
+            [rows(*KUNNARI, game=g, inning=i) for g in range(1, 4) for i in range(2)]
+            + [rows(*CLIMB, game=9)]
+        )
+        lookup = {k: v for k, v in SUPPORTED.items() if k != (0, 29)}
+        lookup[(1, 3)] = entry([4, 1, 0], [-1, 1, 0], p=[0.5, 0.5])
+        base, _, _ = track(games, lookup)
+        changed = games.copy()
+        rng = np.random.default_rng(0)
+        changed["valid"] = rng.random(len(changed)) < 0.6
+        changed["src3"] = np.where(changed.item % 25 & 4, rng.choice([-1, 4], len(changed)), 0)
+        other, _, _ = track(changed, lookup)
+        unit = ["game_id", "inning", "turn", "appearance", "base"]
+        cols = ["sampled", "next_owners", "covered"]
+        m = base.merge(other, on=unit, suffixes=("", "_x"))
+        assert len(m)
+        for c in cols:
+            assert (m[c] == m[f"{c}_x"]).all()
+
+    def test_kunnari_audit(self):
+        def audit(frame):
+            bad = frame.item.eq(29) & frame.src3.eq(4) & frame.kunnari.ne(1)
+            return pd.Series(np.where(bad, "malformed:unverified kunnari", "complete"), frame.index)
+
+        plays = rows(*KUNNARI).assign(kunnari=[1, 0, 0])
+        rec, exc, _ = track(plays, SUPPORTED, audit_fn=audit)
+        assert len(rec) == 5 and len(exc) == 0
+        plays["kunnari"] = 0
+        cut, exc, _ = track(plays, SUPPORTED, audit_fn=audit)
+        assert set(zip(exc.appearance, exc.base)) == {(0, 3), (1, 3)}
+        assert set(exc.reason) == {"audit:malformed:unverified kunnari"}
+        m = rec.merge(cut, on=["appearance", "base"], suffixes=("", "_x"))
+        assert len(m) == 3 and (m.sampled == m.sampled_x).all() and (m.truth == m.truth_x).all()
+
+    def test_quarantine_does_not_leak(self):
+        # A technical double out is quarantined (valid=False). Its labels are never read.
+        plays = rows(*QUARANTINE)
+        plays.loc[2, "reason"] = "technical_out"
+        lookup = {(3, 20): entry([0, 0, 2]), (20, 21): entry([4, 0, 3])}
+        rec, exc, _ = track(plays, lookup)
+        assert set(zip(rec.appearance, rec.base)) == {(0, 1), (1, 1), (1, 2), (3, 1)}
+        assert at(rec, 3, 1).truth == 3
+        assert set(zip(exc.appearance, exc.base)) == {(2, 3), (3, 3)}
+        assert set(exc.reason) == {"invalid:technical_out"}
+        # Dropping the quarantined row leaves a gap: the rest of the half is censored.
+        rec, exc, steps = track(plays.drop(index=2), lookup)
+        assert rec.appearance.max() == 1 and steps.status.tolist()[-1] == "gap"
+        assert set(exc.reason) == {"gap"} and set(exc.base) == {1, 3}
+
+    def test_extra_columns_ignored(self):
+        games = pd.concat([rows(*KUNNARI, game=g) for g in range(1, 5)] + [rows(*CLIMB, game=9)])
+        lookup = {k: v for k, v in SUPPORTED.items() if k != (4, 5)}
+        base = track(games, lookup)
+        rng = np.random.default_rng(1)
+        noisy = games.assign(
+            kunnari=rng.integers(0, 2, len(games)),
+            marker=rng.random(len(games)) < 0.5,
+            technical=rng.random(len(games)) < 0.5,
+            evidence=rng.choice(["none", "kunnari", "unaligned", "contradicted"], len(games)),
+        )
+        for a, b in zip(base, track(noisy, lookup)):
+            pd.testing.assert_frame_equal(a, b)
+        assert "kunnari" not in order(noisy).columns
+
+    def test_compare(self):
+        before = rows(*KUNNARI)
+        before.loc[0, ["valid", "reason"]] = [False, "runs_exceed_departures"]
+        after = rows(*KUNNARI).assign(kunnari=[1, 0, 0])
+        b, _, _ = track(before, {})
+        a, _, _ = track(after, SUPPORTED)
+        table, flows = compare(b, a)
+        row = table[table.base.eq("all") & table.depth.eq("all")].set_index("method")
+        counts = ["before_eligible", "after_eligible", "common", "before_only", "after_only"]
+        assert row.loc["sampled", counts].tolist() == [3, 5, 3, 0, 2]
+        outcomes = ["before_correct", "before_unknown", "after_correct", "after_unknown"]
+        assert row.loc["sampled", outcomes].tolist() == [1, 2, 3, 0]
+        assert row.loc["next_owners", outcomes].tolist() == [1, 2, 1, 2]
+        assert row.truth_changed.sum() == 0 and row.before_wrong.sum() == 0
+        third = table[table.method.eq("sampled") & table.base.eq("3") & table.depth.eq("all")]
+        assert third[["common", "after_only", "after_correct"]].values.tolist() == [[0, 2, 0]]
+        f = flows[flows.method.eq("sampled")].set_index(["before", "after"]).n
+        assert f.to_dict() == {
+            ("correct", "correct"): 1,
+            ("ineligible", "correct"): 2,
+            ("unknown", "correct"): 2,
+        }
+        assert flows.groupby("method").n.sum().tolist() == [5, 5]
 
 
 KEYS_ONLY = ["period", "inning", "turn", "appearance"]
+# s=0 kunnari (batter scores and stays on third), he holds on a single, then scores from third.
+KUNNARI = [(0, 29, 0, 0, 4), (4, 5, 4, 0, 3), (5, 28, 4, 1, 0)]
+SUPPORTED = {
+    (0, 29): entry([0, 0, 4]),
+    (4, 5): entry([4, 0, 3]),
+    (5, 28): entry([4, 1, 0]),
+}
+# Runner reaches second, then a quarantined double out (labels claim he reached third).
+QUARANTINE = [(0, 1, 4, 0, 0), (1, 3, 4, 1, 0), (3, 20, 0, 0, 2, False), (20, 21, 4, 0, 3)]
