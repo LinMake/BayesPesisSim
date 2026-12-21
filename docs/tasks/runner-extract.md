@@ -37,7 +37,8 @@ clear all bases and skip destination checks. Absent pre-play participants are co
 but never classified as outs, scores or wounds.
 
 Columns: `game_id, period, inning, turn, appearance, year, s, t, runs, item, src1, src2, src3,
-valid, reason, kunnari, marker, technical, evidence, plays, absent`. `reason` is `ok` for valid rows,
+valid, reason, kunnari, marker, technical, evidence, marker_base, marker_after, batter_base, skips,
+normalized, plays, absent`. `reason` is `ok` for valid rows,
 otherwise the first failing check in `REASONS`: duplicate_appearance, unlinked, duplicate_sequence
 (a game/sequence pair repeated anywhere), broken_chain (a play's before snapshot differs from the
 previous play's after snapshot), batter_conflict (several batters or a different state batter),
@@ -86,10 +87,44 @@ All earlier checks (duplicate source, backward, passing, occupancy, origin occup
 clearing, actors) are unchanged and never waived by evidence. `build_rows(states, plays,
 credit=False)` reproduces the round-1 rows (no credit, no evidence reasons) for comparison.
 
+Play-level marker evidence (round 3, audit only, never changes a verdict): `marker_base` (int8)
+is the base (1–3) the last marker's aligned actor holds in the after snapshot of the marker play
+itself, 0 off base, -1 without an aligned marker; `marker_after` counts later plays of the
+appearance that change the bases or score; `batter_base` is the batter's base after the last play
+(0 off base, -1 batter unknown). `kunnari_review(rows)` lists invalid marker rows with evidence
+`contradicted` or `unaligned` and a `detail`: `unaligned`, `not_on_third` (the actor is not on
+third after the marker play), `moved_after_marker` (on third after the marker play, then a later
+movement play and the batter is not on third at the end), or `other` (more than one marker, no
+run, terminal or another actor). These rows keep `kunnari_contradicted` and are never accepted
+from play-level evidence; the s=3, item=56 archive case is the `moved_after_marker` pattern.
+
+### Trailing skip normalization (round 3, shared with #6)
+
+`trailing_skips(plays)` returns a boolean Series aligned to `plays.index`, True for a verified
+trailing skip play; the rule is identical to `runner_outcomes.trailing_skips` (#6). Per
+HALF + appearance in `sequence` order, `original` is the first non-null batter. The candidate
+suffix runs from the first play with a non-null batter other than `original` to the end of the
+group. It is marked only if every play in it has a later batter (not `original`, not null),
+`actions` exactly `skip`, `actors` exactly that batter's id, `runs_added == outs_added == 0`,
+`outs_after == outs_before` (when both exist), equal before and after bases (null-equal) and a
+before snapshot equal to the previous play's after snapshot, and the group has a play of
+`original` that is not a pure skip. All or nothing: a return of `original`, a live action of a
+later batter (even before a pure skip), a state change, a wrong actor or an all-skip group marks
+nothing and the row keeps its raw behaviour.
+
+`build_rows(..., normalize=True)` (default) drops the marked plays before aggregation and runs every
+check on the remaining active plays; `duplicate_sequence` is still checked on all plays. The
+appearance key is unchanged, the input frame is not modified, and the replay keeps the skips for
+rotation consumers. `skips` (int8) counts trimmed plays and `normalized` is `skips > 0`.
+`normalize=False` reproduces 7c8214c (`skips == 0` everywhere). `recoveries(raw, rows)` counts
+rows whose reason changed or that were normalized by `year, before, after, recovered, marker,
+evidence, normalized`.
+
 ### batter_conflict diagnostics
 
-`pesisresearch.batter_conflicts.batter_conflicts(rows, states, plays, changes=None)` returns one
-row per batter_conflict row. Rows stay invalid; nothing is recovered or reassigned. Columns: the
+`pesisresearch.batter_conflicts.batter_conflicts(rows, states, plays, changes=None, normalize=True)`
+returns one row per batter_conflict or normalized row (`normalize` must match the rows). Only
+verified trailing skips are trimmed; nothing else is recovered or reassigned. Columns: the
 appearance keys, `year, s, t, runs, state_batter, first_batter, first_agrees, replay_batters,
 plays, changed_plays, first_change` (1-based play position of the first non-null batter that
 differs from the first; 0 if none), `change_sequence, missing_ids` (plays without a batter id),
@@ -100,12 +135,16 @@ change for the batting team after the first play and up to the last changed play
 and `later_on_base` (a later batter id appears among the actors or the base snapshots),
 `state_mismatch`, `category` and `other_reason` (the reason the row would get if batter_conflict
 were not checked, taking the first batter; `ok` means mask, outs, runs, chain, actors and
-accounting reconcile). Indicators are NA when their column is not in the partitions.
+accounting reconcile), `skips`, `normalized`, `reason` (the row's verdict) and `resolution`:
+`conflict` (still batter_conflict, invalid), `recovered` (valid after trimming) or
+`normalized_invalid` (trimmed, then rejected by a later check such as conflicting_actors).
+Indicators describe every replay play, trimmed skips included, and are NA when their column is
+not in the partitions.
 
 `category` names the indicator shared by every changed play, not a proven cause: state_mismatch,
 skip, technical, announced, mixed (every changed play has an indicator but not the same one), or
-unknown. `summary(diag)` counts rows by year, replay_batters, category and other_reason;
-`overlap(diag)` counts every combination of indicators.
+unknown. `summary(diag)` counts rows by year, replay_batters, category, resolution and
+other_reason; `overlap(diag)` counts every combination of indicators with category and resolution.
 
 Replay indicators not in the plays export: the `unannounced`, `lineup_unknown`, `joker_repeat`,
 `order`, `carry` and `reopened` warnings (only in exceptions.csv, at most three per game and
@@ -130,6 +169,22 @@ python -c "import pandas as pd, sys; r = pd.read_csv(sys.argv[1] + '/rows.csv');
 python -c "import pandas as pd, sys; d = pd.read_csv(sys.argv[1] + '/batter_conflicts.csv'); print(d.first_agrees.value_counts()); print(pd.crosstab(d.year, d.replay_batters, margins=True)); print(pd.crosstab(d.category, d.other_reason, margins=True))" $run
 ```
 
+Raw vs normalized (round 3). The same run builds both; `skip_*` files compare
+`normalize=False` (before) with the export (after):
+
+```powershell
+python -c "import pandas as pd, sys; c = pd.read_csv(sys.argv[1] + '/skip_comparison.csv'); print(c.groupby(['marker', 'status'])[['before', 'after']].sum().to_string())" $run
+python -c "import pandas as pd, sys; r = pd.read_csv(sys.argv[1] + '/skip_recoveries.csv'); print(r.groupby(['year', 'before', 'after', 'marker']).n.sum().to_string()); print(r[r.recovered].groupby(['year', 'marker']).n.sum().to_string())" $run
+python -c "import pandas as pd, sys; d = pd.read_csv(sys.argv[1] + '/batter_conflicts.csv'); print(pd.crosstab([d.resolution, d.category], d.reason, margins=True).to_string())" $run
+python -c "import pandas as pd, sys; k = pd.read_csv(sys.argv[1] + '/kunnari_review.csv'); print(k.groupby(['detail', 'reason', 's', 'item']).size().to_string())" $run
+```
+
+To reproduce the raw rows in isolation (no snapshot written):
+
+```powershell
+python -c "from bayespesissim.config import MODEL, REPLAY; import pandas as pd; from pesisresearch.movement_rows import build_rows, PLAYS; s = pd.read_parquet(MODEL / 'states.parquet'); p = pd.concat([pd.read_parquet(f) for f in sorted((REPLAY / 'plays').glob('202[1-6]*.parquet'))], ignore_index=True); raw, rows = build_rows(s, p, normalize=False), build_rows(s, p); print(raw.valid.sum(), rows.valid.sum(), rows.normalized.sum(), rows.skips.astype(int).sum())"
+```
+
 If `PESIS_OUTPUT` is set, replace `outputs` with that folder. The command reads
 `MODEL/states.parquet`, the 2021–2026 `REPLAY/plays/*.parquet` partitions and, when present,
 `REPLAY/changes.csv`, only when run, and writes `outputs/research/RunnerMovements_<stamp>/` with:
@@ -139,11 +194,16 @@ If `PESIS_OUTPUT` is set, replace `outputs` with that folder. The command reads
 - `coverage.csv`: `year, base, occupied, valid, batter, runner, share` (non-terminal rows whose
   destination base is occupied, valid ones and their source kind).
 - `comparison.csv`: `year, marker, status, reason, before, after, change` where before is
-  `credit=False` (round 1, as 4c2fa61) and after is this export; status is accepted or excluded.
+  `credit=False` and after is this export (both normalized, so only the kunnari credit differs);
+  status is accepted or excluded.
 - `transitions.csv`: `before, after, marker, evidence, n` (reason before and after per row).
+- `skip_comparison.csv`, `skip_transitions.csv`: the same with before = `normalize=False` (7c8214c).
+- `skip_recoveries.csv`: `year, before, after, recovered, marker, evidence, normalized, n`.
+- `kunnari_review.csv`: appearance keys, `year, s, t, runs, item, reason, evidence, kunnari,
+  marker_base, marker_after, batter_base, plays, skips, detail`.
 - `batter_conflicts.csv`: columns of `batter_conflicts` above.
-- `batter_conflict_summary.csv`: `year, replay_batters, category, other_reason, n`.
-- `batter_conflict_overlap.csv`: the indicator flags, `category, n`.
+- `batter_conflict_summary.csv`: `year, replay_batters, category, resolution, other_reason, n`.
+- `batter_conflict_overlap.csv`: the indicator flags, `category, resolution, n`.
 - `report.md` and `manifest.json`.
 
 Historical results remain pending.

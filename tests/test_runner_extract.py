@@ -4,8 +4,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from pesisresearch.movement_rows import build_rows, compare, coverage, reasons, transitions
+from pesisresearch.movement_rows import kunnari_review, recoveries, trailing_skips
 from pesisresearch.movement_rows import EVIDENCE, REASONS
 from pesisresearch.batter_conflicts import batter_conflicts, overlap, summary, CATEGORIES
+from pesisresearch.batter_conflicts import RESOLUTIONS
 
 FIXTURE = Path(__file__).resolve().parents[1] / "docs" / "tasks" / "runner-extract.json"
 LABELS = ["year", "game_id", "s", "item", "src1", "src2", "src3", "valid"]
@@ -393,6 +395,154 @@ class BatterConflictTests(unittest.TestCase):
         assert d.category.tolist() == ["state_mismatch", "unknown"]
         assert d.first_agrees.tolist() == [False, True]
         s = summary(d)
-        assert s.n.sum() == 2 and set(s.columns) == {"year", "replay_batters", "category",
-                                                     "other_reason", "n"}
+        cols = {"year", "replay_batters", "category", "resolution", "other_reason", "n"}
+        assert s.n.sum() == 2 and set(s.columns) == cols
+        assert d.resolution.eq("conflict").all() and not d.normalized.any()
         assert overlap(d).n.sum() == 2
+
+
+# Batter 200 moves to first, runner 101 to second; later batters' records follow.
+LIVE = ((101, _, _), (200, 101, _), "101,200", 0, 0)
+STILL = (200, 101, _)
+
+
+def skip(actor, before=STILL, after=STILL, runs=0, outs=0, action="skip"):
+    return (before, after, actor, runs, outs, action)
+
+
+class TrailingSkipTests(unittest.TestCase):
+    def frames(self, plays, batters, s=1, t=3, runs=0, **extra):
+        r = Raw()
+        r.add(40, s, t, runs, plays, **extra)
+        for row, b in zip(r.plays, batters):
+            row["batter"] = b
+        return r.frames()
+
+    def case(self, plays, batters, trimmed, reason="ok", **extra):
+        states, plays = self.frames(plays, batters, **extra)
+        keep = plays.copy()
+        mark = trailing_skips(shuffled(plays, 3))
+        assert mark.dtype == bool and mark.index.equals(shuffled(plays, 3).index)
+        mark = trailing_skips(plays)
+        self.assertEqual(mark.tolist(), trimmed)
+        z = build_rows(shuffled(states, 1), shuffled(plays, 2)).iloc[0]
+        pd.testing.assert_frame_equal(plays, keep)
+        self.assertEqual((z.reason, int(z.skips), bool(z.normalized)), (reason, sum(trimmed),
+                                                                       any(trimmed)))
+        raw = build_rows(states, plays, normalize=False).iloc[0]
+        assert raw.skips == 0 and not raw.normalized
+        return z, raw
+
+    def test_one_skip(self):
+        z, raw = self.case([LIVE, skip("201")], [200, 201], [False, True])
+        assert z.valid and z[SRC].tolist() == [4, 1, 0] and z.plays == 1
+        assert raw.reason == "batter_conflict" and (raw[SRC] == -1).all()
+
+    def test_multiple_skips(self):
+        z, _ = self.case([LIVE, skip("201"), skip("202")], [200, 201, 202], [False, True, True])
+        assert z.valid and z.skips == 2 and z[SRC].tolist() == [4, 1, 0]
+        # The same later batter twice is still a skip-only suffix.
+        self.case([LIVE, skip("201"), skip("201")], [200, 201, 201], [False, True, True])
+
+    def test_return(self):
+        back = (STILL, STILL, "", 0, 0)
+        self.case([LIVE, skip("201"), back], [200, 201, 200], [False] * 3, "batter_conflict")
+
+    def test_intervening_live_action(self):
+        live = skip("201", action="eteni")
+        plays = [LIVE, live, skip("202")]
+        self.case(plays, [200, 201, 202], [False] * 3, "batter_conflict")
+        # A pure skip before a live action of a later batter is not trailing either.
+        plays = [LIVE, skip("201"), skip("202", action="eteni")]
+        self.case(plays, [200, 201, 202], [False] * 3, "batter_conflict")
+
+    def test_changed_state(self):
+        bat = [200, 201]
+        for bad in [skip("201", runs=1), skip("201", outs=1)]:
+            self.case([LIVE, bad], bat, [False, False], "batter_conflict")
+        moved = skip("201", after=(200, _, 101))
+        self.case([LIVE, moved], bat, [False, False], "batter_conflict")
+        gap = skip("201", before=(200, _, 101), after=(200, _, 101))
+        self.case([LIVE, gap], bat, [False, False], "broken_chain")
+        states, plays = self.frames([LIVE, skip("201")], bat)
+        plays.loc[1, "outs_after"] = 1
+        assert not trailing_skips(plays).any()
+
+    def test_wrong_actor(self):
+        for actor in ["200", "", None, "201,200", "201.0"]:
+            self.case([LIVE, skip(actor)], [200, 201], [False, False], "batter_conflict")
+        both = skip("201", action="skip|eteni")
+        self.case([LIVE, both], [200, 201], [False, False], "batter_conflict")
+
+    def test_all_skips(self):
+        plays = [skip("201", STILL, STILL), skip("202")]
+        self.case(plays, [201, 202], [False, False], "batter_conflict", s=3, t=3)
+        # A missing later batter id is not a verified skip.
+        self.case([LIVE, skip("201")], [200, None], [False, False], "conflicting_actors")
+
+    def test_recovered_row_passes_checks(self):
+        # Trimming never waives a later check: the state's runs still disagree.
+        z, _ = self.case([LIVE, skip("201")], [200, 201], [False, True], "runs_mismatch", runs=1)
+        assert not z.valid and (z[SRC] == -1).all()
+        states, plays = self.frames([LIVE, skip("201")], [200, 201])
+        plays = pd.concat([plays, plays.iloc[[1]]], ignore_index=True)
+        assert build_rows(states, plays).reason.iloc[0] == "duplicate_sequence"
+
+    def test_kunnari_recovered(self):
+        kun = ((_, _, _), (_, _, 200), "200", 1, 0, K)
+        rest = skip("201", (_, _, 200), (_, _, 200))
+        z, raw = self.case([kun, rest], [200, 201], [False, True], s=0, t=4, runs=1)
+        assert (z.evidence, z.kunnari, z["item"], *z[SRC]) == ("kunnari", 1, 29, 0, 0, 4)
+        assert z.marker_base == 3 and z.marker_after == 0 and z.batter_base == 3
+        assert raw.reason == "batter_conflict"
+
+    def test_recoveries_and_diagnostics(self):
+        r = Raw()
+        r.add(41, 1, 3, 0, [LIVE, skip("201")])
+        r.add(41, 1, 3, 0, [LIVE, skip("201", action="eteni")], appearance=2)
+        r.add(41, 1, 3, 1, [LIVE, skip("201")], appearance=3)
+        for row in r.plays:
+            row["batter"] = 201 if row["actors"] == "201" else 200
+        states, plays = r.frames()
+        rows, raw = build_rows(states, plays), build_rows(states, plays, normalize=False)
+        assert rows.reason.tolist() == ["ok", "batter_conflict", "runs_mismatch"]
+        assert rows.skips.dtype == np.int8 and rows.normalized.dtype == bool
+        rec = recoveries(raw, rows).set_index(["before", "after"])
+        assert rec.n.sum() == 2 and rec.recovered.loc[("batter_conflict", "ok")]
+        assert not rec.recovered.loc[("batter_conflict", "runs_mismatch")]
+        c = compare(raw, rows).set_index(["year", "marker", "status", "reason"])
+        assert c.loc[(2021, False, "accepted", "ok")].tolist() == [0, 1, 1]
+        d = batter_conflicts(rows, states, plays)
+        assert d.resolution.tolist() == ["recovered", "conflict", "normalized_invalid"]
+        assert d.reason.tolist() == rows.reason.tolist() and d.skips.tolist() == [1, 0, 1]
+        assert d.category.tolist() == ["skip", "unknown", "skip"]
+        assert set(d.resolution) <= set(RESOLUTIONS)
+        assert set(summary(d).resolution) == set(d.resolution)
+        d = batter_conflicts(raw, states, plays, normalize=False)
+        assert d.resolution.eq("conflict").all() and len(d) == 3
+
+
+class MarkerPlayTests(unittest.TestCase):
+    def test_marker_then_movement(self):
+        # s=3, item=56: the batter is on third after the marker play, then a later play moves him.
+        kun = ((101, 102, _), (_, 101, 200), "200,102,101", 2, 0, K + "|eteni|eteni")
+        swap = ((_, 101, 200), (_, 200, 101), "101,200", 0, 0, "eteni|eteni")
+        z = one(3, 6, 2, [kun, swap])
+        assert (z.reason, z.evidence, z.kunnari, z["item"]) == ("kunnari_contradicted",
+                                                                "contradicted", 0, 56)
+        assert (z.marker_base, z.marker_after, z.batter_base) == (3, 1, 2)
+        r = Raw()
+        r.add(20, 3, 6, 2, [kun, swap])
+        r.add(20, 0, 4, 1, [((_, _, _), (_, _, 200), "200", 1, 0, K)], appearance=2)
+        r.add(20, 1, 2, 1, [((101, _, _), (_, 200, _), "200,101", 1, 0, K + "|eteni")],
+              appearance=3)
+        r.add(20, 0, 4, 1, [((_, _, _), (_, _, 200), "", 1, 0, K)], appearance=4)
+        rows = build_rows(*r.frames())
+        assert rows.reason.tolist() == ["kunnari_contradicted", "ok", "ok", "missing_actors"]
+        review = kunnari_review(rows)
+        assert review.detail.tolist() == ["moved_after_marker", "unaligned"]
+        assert rows.marker_base.tolist() == [3, 3, 2, -1]
+        assert rows.marker_after.tolist() == [1, 0, 0, 0]
+        # Without a marker the play-level columns are empty.
+        z = one(0, 1, 0, [((_, _, _), (200, _, _), "200", 0, 0)])
+        assert (z.marker_base, z.marker_after, z.batter_base) == (-1, 0, 1)

@@ -20,6 +20,9 @@ FLAGS = [
 ]
 # The category names the indicator shared by every changed play. It is not a proven cause.
 CATEGORIES = ["state_mismatch", "skip", "technical", "announced", "mixed", "unknown"]
+# conflict: still batter_conflict. recovered: valid after trimming verified trailing skips.
+# normalized_invalid: trimmed, then rejected by a later check.
+RESOLUTIONS = ["conflict", "recovered", "normalized_invalid"]
 
 
 def names(text):
@@ -94,34 +97,53 @@ def diagnose(g, state, changes):
     )
 
 
-def batter_conflicts(rows, states, plays, changes=None):
-    """One row per batter_conflict row of rows = build_rows(states, plays).
+def batter_conflicts(rows, states, plays, changes=None, normalize=True):
+    """One row per batter_conflict or normalized row of rows = build_rows(states, plays, ...).
 
-    changes is the optional replay changes.csv frame (game_id, sequence, team) used for the
-    substitution flag. other_reason is the reason the row would get if batter_conflict were not
-    checked, taking the first batter: it reconciles mask, outs, runs, chain and actors only.
+    normalize must match the rows. changes is the optional replay changes.csv frame (game_id,
+    sequence, team) used for the substitution flag. Indicators describe every replay play,
+    trimmed trailing skips included. other_reason is the reason the row would get if
+    batter_conflict were not checked, taking the first batter: it reconciles mask, outs, runs,
+    chain and actors only. resolution is one of RESOLUTIONS and reason is the row's verdict.
     """
-    other = build_rows(states, plays, ignore=("batter_conflict",))
-    sel = rows[rows.reason.eq("batter_conflict")]
+    other = build_rows(states, plays, ignore=("batter_conflict",), normalize=normalize)
+    normalized = rows.normalized if "normalized" in rows else pd.Series(False, rows.index)
+    sel = rows[rows.reason.eq("batter_conflict") | normalized]
     out = sel[KEYS + ["year", "s", "t", "runs"]].copy()
     out["other_reason"] = other.reason[sel.index].to_numpy()
     st = regulation(states).drop_duplicates(KEYS).set_index(KEYS)
     st = st.batter.astype("float64") if "batter" in st else pd.Series(np.nan, st.index)
     p = regulation(plays).merge(out[KEYS], on=KEYS).sort_values(KEYS + ["sequence"])
     found = {k: diagnose(g, st.get(k, np.nan), changes) for k, g in p.groupby(KEYS, sort=False)}
-    # batter_conflict rows are linked, so every key has plays.
+    # batter_conflict and normalized rows are linked, so every key has plays.
     d = pd.DataFrame([found[tuple(k)] for k in out[KEYS].to_numpy()], index=out.index)
     d[["state_batter", "first_batter"]] = d[["state_batter", "first_batter"]].astype("Int64")
-    return pd.concat([out.drop(columns="other_reason"), d, out.other_reason], axis=1)
+    reason = sel.reason
+    res = np.select(
+        [reason.eq("batter_conflict"), reason.eq("ok")], RESOLUTIONS[:2], RESOLUTIONS[2]
+    )
+    tail = pd.DataFrame(
+        dict(
+            other_reason=out.other_reason,
+            skips=sel.skips if "skips" in sel else 0,
+            normalized=normalized[sel.index],
+            reason=reason,
+            resolution=res,
+        ),
+        index=out.index,
+    )
+    tail["skips"] = tail.skips.astype(np.int8)
+    return pd.concat([out.drop(columns="other_reason"), d, tail], axis=1)
 
 
 def summary(diag):
-    """Rows by year, distinct replay batters, category and the reason left without the check."""
-    keys = ["year", "replay_batters", "category", "other_reason"]
+    """Rows by year, replay batters, category, resolution and the reason left without the check."""
+    keys = ["year", "replay_batters", "category", "resolution", "other_reason"]
     return diag.groupby(keys).size().rename("n").reset_index()
 
 
 def overlap(diag):
     """Rows per combination of indicators. NA means the indicator's column was not exported."""
     z = diag.assign(missing=diag.missing_ids > 0)
-    return z.groupby(FLAGS + ["category"], dropna=False).size().rename("n").reset_index()
+    keys = FLAGS + ["category", "resolution"]
+    return z.groupby(keys, dropna=False).size().rename("n").reset_index()
