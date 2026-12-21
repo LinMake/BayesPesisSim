@@ -38,7 +38,32 @@ Both estimate paths are given the historical item sequence. In simulation the it
 
 ## Before/after comparison
 
-`compare(before, after)` takes the records of two exports, for example before and after the #1 extraction fixes. A unit is an occupied destination (appearance keys + base) with traceable truth. Units in both exports are **common**. `before_only` units lost eligibility and `after_only` units gained it. The outcome counts `before_*` and `after_*` (correct, wrong, unknown) are taken on common units only, so their difference is an accuracy change on the fixed denominator `common`. Eligibility changes show up only in `before_eligible`, `after_eligible`, `before_only` and `after_only`. `truth_changed` counts common units whose true runner differs between exports. Depth is the after depth (the before depth for `before_only`). Each export fits its own lookup from its own earlier years. Half seeds depend only on the half keys, so a common unit with the same state sequence gets the same draws.
+`compare(before, after)` takes the records of two exports, for example before and after the #1 extraction fixes. A unit is an occupied destination (appearance keys + base) with traceable truth. Units in both exports are **common**. `before_only` units lost eligibility and `after_only` units gained it. The outcome counts `before_*` and `after_*` (correct, wrong, unknown) are taken on common units only, so their difference is an accuracy change on the fixed denominator `common`. Eligibility changes show up only in `before_eligible`, `after_eligible`, `before_only` and `after_only`. `truth_changed` counts common units whose true runner differs between exports. Depth is the after depth (the before depth for `before_only`). Each export fits its own lookup from its own earlier years. Half seeds depend only on the half keys. Under the default scheme a common unit gets the same uniform only if its half has the same rows before it in both exports (see Draw synchronization below).
+
+## First divergence of changed common units
+
+`compare()` counts how outcomes moved on common units. `diverge(before, after, log_before, log_after)` explains them. For every common unit whose sampled outcome changed (for example unknown→wrong, unknown→correct or correct→wrong), it follows the unit's **lineage**, the chain of (appearance, base) along which its estimate was carried, back to where that runner batted. It takes the union of the lineages of the two runs. The first divergence is the earliest lineage step whose estimate after the step differs, or which is missing or has another (s, item) in one run. It is always within the half.
+
+The logs come from `track(..., log=[])`. They hold one row per appearance: the draw index and its uniform, a fingerprint of the lookup entry (empty for a missing key), the sampled codes and the estimate before (`e1`–`e3`) and after (`o1`–`o3`) the row. The root cause at the first divergent step is checked in this order:
+
+| root | meaning |
+|---|---|
+| `lookup` | The (s, item) entry differs between the two fitted lookups. `support` is `gained` (newly supported key), `lost` (now the fallback) or `changed` (assignments or CDF differ). |
+| `desync` | Same entry, but a different draw index, so a different uniform is used for the same step. Rows were added or removed earlier in the half. |
+| `sample` | Same entry, same draw index and identical upstream estimates, but another uniform. Impossible with matched seeds and inputs, so it only appears when two seeds are compared. It is a consistency check. |
+| `sequence` | The lineage step is missing or has another (s, item) in one export. |
+
+`cause` is the root at the unit's own step. If an earlier step in the lineage diverged, `cause` is `upstream` and the error was inherited. `lag` is the number of appearances between the first divergence and the unit. `draw_shift` is the change in draw index at that step (after − before). `truth` marks a unit whose estimate is unchanged while its truth changed.
+
+### Draw synchronization
+
+By default (`draws="row"`, the benchmark), each half has the generator `SeedSequence([seed, game_id, period, inning, turn])`, and its i-th row uses the i-th uniform, whatever that row is. A common unit is always tracked in both exports, and a gap or discontinuity censors the rest of a half. Within a half, the draws can therefore only shift when the two exports begin the half at different appearances (a leading row that is still consistent with s=0, e.g. a recovered home run with item 25). The diagnostic labels this `desync` and does not assume it is rare.
+
+The opt-in `draws="appearance"` scheme is counter-based. Each appearance gets its own generator `SeedSequence([seed, game_id, period, inning, turn, appearance])`. Its uniform does not depend on how many rows come before it, so before/after runs stay synchronized and `desync` cannot occur. It gives different draws from the default, so it is never the benchmark. Report both schemes side by side. The default output, including `chains.csv`, is unchanged unless `--draws appearance` is given.
+
+### Multiple matched seeds
+
+`matched(before_rows, after_rows, seeds, years, min_support, draws)` fits each export's lookups once. Then, for each draw scheme and each seed, it tracks both exports with that same seed and scheme. It returns `transitions()`, the common-unit counts for every before_after outcome pair (`unknown_correct`, `unknown_wrong`, `correct_wrong`, ...) by draws, seed, year and base, together with the `diverge()` rows for every seed. `seed=pooled` sums over seeds, so every common unit is counted once per seed. Year and base have `all` margins. `causes(units)` counts the changed units by draws, seed, base, transition, cause, root and support. Matched seeds only show whether a movement is systematic. They must not be used to choose a seed or a draw scheme on these folds.
 
 ## Private-data validation
 
@@ -50,7 +75,13 @@ $env:PYTHONPATH = "src"
 python -m pesisresearch.movement_chains rows.parquet --out out\chains --seed 42 --min-support 5 --years 2023 2024 2025 2026
 # Before/after the extraction fixes, on common rows
 python -m pesisresearch.movement_chains rows_after.parquet --before rows_before.parquet --out out\chains-compare --seed 42 --min-support 5 --years 2023 2024 2025 2026
+# The same, plus first-divergence tracing over matched seeds under both draw schemes
+python -m pesisresearch.movement_chains rows_after.parquet --before rows_before.parquet --out out\chains-diverge --seed 42 --min-support 5 --years 2023 2024 2025 2026 --seeds 42 43 44 45 46 47 48 49 50 51 --diagnose-draws row appearance
+# Optional: the main run with counter-based draws (not the benchmark)
+python -m pesisresearch.movement_chains rows.parquet --out out\chains-appearance --draws appearance
 ```
+
+`--draws {row,appearance}` (default `row`) sets the scheme of the main run, which writes `chains.csv` and `compare.csv`. With `--before`, `--seeds` (default `--seed`) and `--diagnose-draws` (default `--draws`) set the matched-seed diagnostic.
 
 Outputs:
 
@@ -60,5 +91,8 @@ Outputs:
 * With `--before`, the same three files for the earlier export prefixed `before_`, plus
   * `compare.csv`: year, method, base, depth, before_eligible, after_eligible, common, before_only, after_only, truth_changed, before_correct, before_wrong, before_unknown, after_correct, after_wrong, after_unknown.
   * `flows.csv`: year, method, before, after, n. Outcomes are correct, wrong, unknown or ineligible, one count per unit.
+  * `seeds.csv`: draws, seed (each seed and `pooled`), year (and `all`), base (1, 2, 3, all), common, then one count per sampled before_after outcome pair: correct_correct, correct_wrong, correct_unknown, wrong_correct, wrong_wrong, wrong_unknown, unknown_correct, unknown_wrong, unknown_unknown.
+  * `divergence.csv`: one row per changed common unit and seed: game_id, period, inning, turn, appearance, year, base, s, item, truth_changed, truth, before, after (sampled tokens, -1 unknown), transition, cause (upstream, lookup, sample, desync, sequence, truth), root, support (gained, lost, changed or empty), first_appearance, first_s, first_item, lag, draw_shift, draws, seed.
+  * `causes.csv`: draws, seed (and `pooled`), base (and `all`), transition, cause, root, support, n.
 
-The console prints the depth=`all` rows, exclusions by reason, the step table and, with `--before`, the depth=`all` comparison. Historical rates are not test targets.
+The console prints the depth=`all` rows, exclusions by reason, the step table and, with `--before`, the depth=`all` comparison, the matched-seed transitions for all years and the pooled causes. Historical rates are not test targets.
