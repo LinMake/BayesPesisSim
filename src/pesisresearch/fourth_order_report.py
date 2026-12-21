@@ -14,7 +14,7 @@ from .structure_report import observed, summarize
 from .reach_order_report import summarize as opening_summary
 
 
-def validate_structure(out, read, save, g, audit):
+def validate_structure(out, read, save, g, audit, models=MODELS):
     states = pd.read_parquet(out.source(MODEL / "states.parquet"))
     tags, _ = second_sources(out, 3)
     games = matches()
@@ -26,7 +26,7 @@ def validate_structure(out, read, save, g, audit):
         t = tags[tags.game_id.isin(ids) & (tags.period < 2)]
         checks.append(dict(year=year, **history(a, games, (2, 3))))
         series = {"Observed": summarize(observed(a, games.loc[ids], t))}
-        for name in MODELS:
+        for name in models:
             with np.load(out.source(audit / f"{year}_{name}.npz")) as data:
                 np.testing.assert_array_equal(data["ids"], batch.game_id)
                 z = data["counts"][keep].sum(axis=(0, 1))
@@ -37,11 +37,11 @@ def validate_structure(out, read, save, g, audit):
                 raise ValueError("Unexpected rotation or early stop")
             series[name] = summarize(z)
             series[name]["chase_stops", 0] = z[3, 114]
-        for metric, i in series["TrackRun2"]:
+        for metric, i in series[models[0]]:
             rows.append(dict(year=year, metric=metric, bin=i,
                              **{m: s.get((metric, i), np.nan) for m,s in series.items()}))
     table = pd.DataFrame(rows)
-    total = table.groupby(["metric","bin"])[["Observed", *MODELS]].sum(min_count=1).reset_index()
+    total = table.groupby(["metric","bin"])[["Observed", *models]].sum(min_count=1).reset_index()
     save("structure", pd.concat([table, total.assign(year="all")]))
     save("history", checks)
     freq = opening_summary(read("counts", audit))
@@ -53,9 +53,78 @@ def validate_structure(out, read, save, g, audit):
                                                        (total.bin == 4), name].iloc[0])
 
 
+def evaluation(out, read, save, g, sim, models, comparisons):
+    """Use the same market grid, matched streams and date bootstrap across studies."""
+    cfg = out.config["research"]
+    markets = ["game_id", "day", "result", "odds_home", "odds_away"]
+    keys = ["game_id", "day", "year", "result"]
+    original = read("prices", sim)[markets]
+    if len(original) != 442 or not original.game_id.is_unique:
+        raise ValueError("Check markets")
+    prices = original.copy()
+    prices.day = pd.to_datetime(prices.day)
+    prices = prices.sort_values(["day", "game_id"]).set_index("game_id")
+    prices["year"] = prices.day.dt.year
+    prices["payout"] = 1 / (1/prices.odds_home + 1/prices.odds_away)
+    grid = read("bankroll", sim).pivot(index=["year","fraction","edge","cap"],
+                                      columns="model", values="final")[models]
+    if grid.shape != (90, len(models)) or grid.isna().any().any():
+        raise ValueError("Incomplete grid")
+    scores, contrasts, budgets, policies = [], [], [], []
+
+    def join(frame, folder, names, seed):
+        meta = json.loads(out.source(folder / "manifest.json").read_text(encoding="utf-8"))
+        if meta["config"]["research"].get("match_offset", 0) != seed * 40_000_000:
+            raise ValueError("Mismatched seed range")
+        d = read("forecasts", folder)
+        pd.testing.assert_frame_equal(g[keys], d[keys])
+        pd.testing.assert_frame_equal(original, read("prices", folder)[markets])
+        frame[names] = d[names]
+
+    def evaluate(seed, d, names):
+        if not d[names].apply(lambda x: x.between(0, 1)).all().all():
+            raise ValueError("Invalid probabilities")
+        for year, f in [("all", d), *d.groupby("year")]:
+            for model in names:
+                scores.append(dict(seed=seed, year=year, model=model,
+                                   **binary(f.result, f[model])[0]))
+        pairs = comparisons(seed)
+        for model, ref in pairs:
+            contrasts.append(dict(seed=seed, model=model, reference=ref,
+                                  **paired(d, model, ref, cfg)))
+        frame = d.set_index("game_id")
+        for year, fraction, edge, cap in grid.index:
+            part = prices if year == "all" else prices[prices.year == int(year)]
+            tags = dict(seed=seed, year=year, fraction=fraction, edge=edge, cap=cap)
+            row = tags.copy()
+            for model in names:
+                p = frame.loc[part.index, model]
+                bets, w = settle(part, p, 1-p, edge, cap, fraction, 1000)
+                if not np.isclose(1000 + bets.profit.sum(), w.iloc[-1]):
+                    raise ValueError("Ledger mismatch")
+                if seed == 0 and model in models:
+                    np.testing.assert_allclose(w.iloc[-1], grid.loc[(year,fraction,edge,cap), model])
+                row[model] = round(w.iloc[-1], 2)
+                if (fraction, edge, cap) == (.25, .1, .05):
+                    clean = part[part.payout <= 1]
+                    h = p.loc[clean.index]
+                    _, filtered = settle(clean, h, 1-h, edge, cap, fraction, 1000)
+                    policies.append(dict(**tags, model=model, final=w.iloc[-1], bets=len(bets),
+                                         drawdown=1-(w/w.cummax().clip(lower=1000)).min(),
+                                         filtered=filtered.iloc[-1]))
+            budgets.append(row)
+
+    def finish():
+        save("metrics", scores)
+        save("pairs", contrasts)
+        save("policy", policies)
+        save("grid", budgets)
+
+    return keys, join, evaluate, finish
+
+
 def main():
     out = Snapshot("FourthOrderComparison")
-    cfg = out.config["research"]
 
     def read(key, folder):
         return pd.read_csv(out.source(folder / (key + ".csv")))
@@ -75,68 +144,16 @@ def main():
     phase = matches().loc[g.game_id, "phase"].to_numpy()
     np.testing.assert_array_equal(g.Chase[phase == 1], g.Fourth[phase == 1])
     validate_structure(out, read, save, g, completed(ROOT, "FourthOrderAudit0"))
-    markets = ["game_id", "day", "result", "odds_home", "odds_away"]
-    keys = ["game_id", "day", "year", "result"]
-    original = read("prices", sim)[markets]
-    if len(original) != 442 or not original.game_id.is_unique:
-        raise ValueError("Check markets")
-    prices = original.copy()
-    prices.day = pd.to_datetime(prices.day)
-    prices = prices.sort_values(["day", "game_id"]).set_index("game_id")
-    prices["year"] = prices.day.dt.year
-    prices["payout"] = 1 / (1/prices.odds_home + 1/prices.odds_away)
-    grid = read("bankroll", sim).pivot(index=["year","fraction","edge","cap"],
-                                      columns="model", values="final")[MODELS]
-    if grid.shape != (90, len(MODELS)) or grid.isna().any().any():
-        raise ValueError("Incomplete grid")
-    scores, contrasts, budgets, policies = [], [], [], []
-    repeated = ["TrackRun2", "OpenOrder", "Fourth", "FourthOpen"]
 
-    def join(frame, folder, names, seed):
-        meta = json.loads(out.source(folder / "manifest.json").read_text(encoding="utf-8"))
-        if meta["config"]["research"].get("match_offset", 0) != seed * 40_000_000:
-            raise ValueError("Mismatched seed range")
-        d = read("forecasts", folder)
-        pd.testing.assert_frame_equal(g[keys], d[keys])
-        pd.testing.assert_frame_equal(original, read("prices", folder)[markets])
-        frame[names] = d[names]
-
-    def evaluate(seed, d, names):
-        if not d[names].apply(lambda x: x.between(0, 1)).all().all():
-            raise ValueError("Invalid probabilities")
-        for year, f in [("all", d), *d.groupby("year")]:
-            for model in names:
-                scores.append(dict(seed=seed, year=year, model=model,
-                                   **binary(f.result, f[model])[0]))
+    def comparisons(seed):
         pairs = [("Fourth","TrackRun2"), ("FourthOpen","Fourth"),
                  ("FourthOpen","OpenOrder"), ("FourthOpen","TrackRun2")]
         if seed == 0:
             pairs.extend(zip(MODELS[1:5], MODELS[:4]))
-        for model, ref in pairs:
-            contrasts.append(dict(seed=seed, model=model, reference=ref,
-                                  **paired(d, model, ref, cfg)))
-        frame = d.set_index("game_id")
-        for year, fraction, edge, cap in grid.index:
-            part = prices if year == "all" else prices[prices.year == int(year)]
-            tags = dict(seed=seed, year=year, fraction=fraction, edge=edge, cap=cap)
-            row = tags.copy()
-            for model in names:
-                p = frame.loc[part.index, model]
-                bets, w = settle(part, p, 1-p, edge, cap, fraction, 1000)
-                if not np.isclose(1000 + bets.profit.sum(), w.iloc[-1]):
-                    raise ValueError("Ledger mismatch")
-                if seed == 0 and model in MODELS:
-                    np.testing.assert_allclose(w.iloc[-1], grid.loc[(year,fraction,edge,cap), model])
-                row[model] = round(w.iloc[-1], 2)
-                if (fraction, edge, cap) == (.25, .1, .05):
-                    clean = part[part.payout <= 1]
-                    h = p.loc[clean.index]
-                    _, filtered = settle(clean, h, 1-h, edge, cap, fraction, 1000)
-                    policies.append(dict(**tags, model=model, final=w.iloc[-1], bets=len(bets),
-                                         drawdown=1-(w/w.cummax().clip(lower=1000)).min(),
-                                         filtered=filtered.iloc[-1]))
-            budgets.append(row)
+        return pairs
 
+    repeated = ["TrackRun2", "OpenOrder", "Fourth", "FourthOpen"]
+    keys, join, evaluate, finish = evaluation(out, read, save, g, sim, MODELS, comparisons)
     join(g, archive, ["OpenOrder"], 0)
     evaluate(0, g, MODELS + ["OpenOrder"])
     frames, repeat_structure = [], []
@@ -164,10 +181,7 @@ def main():
     avg = g[keys].copy()
     avg[repeated] = np.mean(frames, axis=0)
     evaluate("mean", avg, repeated)
-    save("metrics", scores)
-    save("pairs", contrasts)
-    save("policy", policies)
-    save("grid", budgets)
+    finish()
     save("repeat_structure", repeat_structure)
     out.finish("Control matched. Replay counts, seed ranges, prices and balances checked.")
 
