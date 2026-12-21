@@ -305,6 +305,7 @@ def turn(
     resume = cursor < 0
     if resume:
         cursor = -cursor - 1
+    initial_cursor = cursor
     seen_third = False
     owners = np.full(3, 12, np.int64)
     scratch = np.empty(3, np.int64)
@@ -341,6 +342,10 @@ def turn(
                 u = np.random.random()
                 for idx in range(9):
                     cutoff = skip[state // 8, cursor, idx]
+                    # The extra rows apply only to regular openers of later
+                    # regulation innings. Joker selection has already happened.
+                    if skip.shape[0] == 6 and appearance == 0 and 0 < inning < 4:
+                        cutoff = skip[2 + inning, cursor, idx]
                     if (
                         pressure is not None
                         and opening
@@ -520,6 +525,18 @@ def turn(
                     totals[regular, 139] += jumped
             regular += 1
         # Optional regulation counters. No extra random draws.
+        if matchup is not None and totals.shape[1] == 155:
+            row = totals[slot]
+            row[133] += 1
+            row[134] += state % 8 == 1
+            if state % 8 == 0:
+                row[135 + state // 8] += 1
+                row[138 + state // 8] += item % 25 % 8 == 1
+                row[141] += item % 25 % 2 == 1
+            if appearance == 0:
+                row[142 + inning] += 1
+                if inning > 0 and slot < 9:
+                    row[146 + (slot - initial_cursor) % 9] += 1
         if matchup is not None and totals.shape[1] == 163 and state % 8 == 1:
             record_first(totals[slot], extra, r, j, state // 8, item, q, hold, pick)
         if totals.shape[1] > 9 and inning < 4:
@@ -636,6 +653,8 @@ def games(
         width = 133
         if matchups.shape[-1] == 39:
             width = 163
+        if matchups.shape[-1] == 40:
+            width = 155
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
