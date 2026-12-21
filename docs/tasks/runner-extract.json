@@ -1,0 +1,62 @@
+[
+  {
+    "year": 2021,
+    "game_id": 1,
+    "s": 0,
+    "item": 1,
+    "src1": 4,
+    "src2": 0,
+    "src3": 0,
+    "valid": true
+  },
+  {
+    "year": 2021,
+    "game_id": 2,
+    "s": 1,
+    "item": 3,
+    "src1": 4,
+    "src2": 1,
+    "src3": 0,
+    "valid": true
+  },
+  {
+    "year": 2022,
+    "game_id": 3,
+    "s": 3,
+    "item": 13,
+    "src1": 4,
+    "src2": 0,
+    "src3": 2,
+    "valid": true
+  },
+  {
+    "year": 2022,
+    "game_id": 4,
+    "s": 3,
+    "item": 13,
+    "src1": 4,
+    "src2": 0,
+    "src3": 1,
+    "valid": true
+  },
+  {
+    "year": 2023,
+    "game_id": 5,
+    "s": 4,
+    "item": 26,
+    "src1": 4,
+    "src2": 0,
+    "src3": 0,
+    "valid": true
+  },
+  {
+    "year": 2023,
+    "game_id": 6,
+    "s": 17,
+    "item": 24,
+    "src1": 0,
+    "src2": 0,
+    "src3": 0,
+    "valid": true
+  }
+]

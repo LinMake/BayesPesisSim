@@ -130,26 +130,31 @@ class Matchups(Hitters):
                 )
             )
 
+    def tilt(self, name):
+        """Log-odds shifts by side, base, batting slot and runner slot (12 unknown)."""
+        table = np.zeros((*self.ids.shape[:2], 3, 12, 13))
+        stage = MODELS.index(name)
+        for b, (bat, runner, arm, coef) in enumerate(self.parts):
+            t = table[:, :, b]
+            if stage >= b + 1:
+                t += runner
+            if b > 0 and stage >= 3 + b:
+                t += arm
+            if stage >= 6:
+                i, j = PAIRS[stage - 6]
+                values = [bat, runner, arm]
+                t += coef[stage - 6] * values[i] * values[j]
+        if not np.isfinite(table).all():
+            raise ValueError("Invalid tilt")
+        return table
+
     def selector(self, name):
         def simulate(n, seed, *args):
             year = seed - 42
             if self.year != year:
                 self.prepare(year)
             skills = factors(self.ids, self.players, self.rates_by_player, self.bg, self.mix, 1)
-            table = np.zeros((*self.ids.shape[:2], 3, 12, 13))
-            stage = MODELS.index(name)
-            for b, (bat, runner, arm, coef) in enumerate(self.parts):
-                t = table[:, :, b]
-                if stage >= b + 1:
-                    t += runner
-                if b > 0 and stage >= 3 + b:
-                    t += arm
-                if stage >= 6:
-                    i, j = PAIRS[stage - 6]
-                    values = [bat, runner, arm]
-                    t += coef[stage - 6] * values[i] * values[j]
-            if not np.isfinite(table).all():
-                raise ValueError("Invalid tilt")
+            table = self.tilt(name)
             choices = self.tables["Player"].cumsum(-1).reshape(-1, 2, 192, 9, 3)
             scores, slots = synchronized(
                 n, seed, *args, target=4, choices=choices, audit=2, skills=skills, matchups=table

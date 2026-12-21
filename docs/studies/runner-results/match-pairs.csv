@@ -1,0 +1,4 @@
+model,reference,log_loss_delta,log_loss_low,log_loss_high,brier_delta,brier_low,brier_high
+TrackRun1,Run1,-0.00021085,-0.00061322,0.00017689,-0.00011704,-0.00027155,3.122e-05
+TrackRun2,Run2,-0.0002324,-0.00066797,0.00021137,-0.00012683,-0.00029045,3.82e-05
+TrackRun3,Run3,1.643e-05,-0.00049752,0.00052877,-1.367e-05,-0.00020131,0.00017726
