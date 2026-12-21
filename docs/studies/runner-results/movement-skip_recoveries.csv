@@ -1,0 +1,16 @@
+year,before,after,recovered,marker,evidence,normalized,n
+2021,batter_conflict,ok,True,False,none,True,1296
+2022,batter_conflict,conflicting_actors,False,False,none,True,4
+2022,batter_conflict,ok,True,False,none,True,1140
+2023,batter_conflict,conflicting_actors,False,False,none,True,1
+2023,batter_conflict,ok,True,False,none,True,1214
+2023,batter_conflict,ok,True,True,kunnari,True,1
+2024,batter_conflict,conflicting_actors,False,False,none,True,1
+2024,batter_conflict,missing_actors,False,False,none,True,1
+2024,batter_conflict,ok,True,False,none,True,1314
+2025,batter_conflict,conflicting_actors,False,False,none,True,1
+2025,batter_conflict,ok,True,False,none,True,1320
+2025,batter_conflict,ok,True,True,contradicted,True,1
+2026,batter_conflict,conflicting_actors,False,False,none,True,1
+2026,batter_conflict,missing_actors,False,False,none,True,1
+2026,batter_conflict,ok,True,False,none,True,1251
