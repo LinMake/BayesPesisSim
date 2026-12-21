@@ -67,6 +67,41 @@ Module: `src/pesisresearch/joint_advance.py`. Tests: `tests/test_runner_joint.py
   AFTER and other BEFORE, only_export rows enter and only_other rows leave.
   `transitions(records, other)` crosstabs each record's reason in both raw exports
   (year, origin, reason_export, reason_other, n; "absent" if missing on one side).
+* Trailing-skip normalization (runner-outcomes round 3): `skips` (int8) and `normalized` (bool)
+  are known audit columns and never count as flags. A normalized record passed every other
+  check of the export, so it is eligible like any other.
+* `shifts(records, other)` (two raw exports; export AFTER, other BEFORE) gives gained and lost
+  eligible records with success rates. Status per record: retained (eligible in both), gained
+  (only after), lost (only before), neither. One row per year, origin, status, reason (adapter
+  step on the side that excludes the record, "kept" for retained, "absent" if the record is
+  missing there), detail (that side's export `reason`, e.g. batter_changed, or "none") and
+  normalized, with n, label counts `export_<class>` and `other_<class>` over success
+  (advance/score), failure (out/wound), hold, unresolved and absent (no record), each summing to
+  n, so the unclassified denominator stays explicit, and `export_rate` / `other_rate` =
+  success / (success + failure). `success`, `failure` and `rate` use the label that made the
+  record eligible: the new label for retained and gained, the PRIOR label (outcome in the
+  other export) for lost records; neither has no rate. `summary(shifts, by)` sums over any
+  columns (e.g. `["year", "status"]`, `["origin", "status", "reason", "detail"]`) and
+  recomputes the rates.
+* `eligibility(frame, other, years, recovered=keys)` separates training from evaluation
+  eligibility (two adapted exports, frame AFTER, other BEFORE). Per origin and fold, the
+  Context and full models are fitted on each export's own eligible earlier history (train
+  `export` / `other`) and both fits score each test set (`TESTS`): `common` (keys eligible in
+  both with the same outcome; the AFTER row), `export` (all new-eligible), `other` (all
+  old-eligible), `only_export` (gained), `only_other` (lost, with their prior labels) and
+  `recovered` (gained or `normalized` keys among the new-eligible rows). Folds where either
+  training set lacks history are skipped for both, so both fits always score identical rows.
+  Reading: the training effect is train export vs other within one test set (common is the
+  cleanest); the evaluation effect is test export vs other (or common) under one training.
+  Returns (metrics with year (fold or "all"), origin, train, test, model, train_n and the
+  `score` columns; empty test sets have n = 0 and NaN metrics, skipped).
+* Selection on later events: whether a record stays eligible depends on what happened after
+  the runner's start state (e.g. a later batter-ID change or skip in the appearance, the
+  resolution itself). Restricting evaluation to retained or common cases therefore selects on
+  events observed after the forecast, and the removed records were overwhelmingly failures
+  (see below). Compare `export`, `other` and `common` test sets side by side and read the
+  `only_*` and `recovered` subgroups separately; no single restricted set is an unbiased
+  held-out sample.
   Only isolated starts are kept, so the eligibility set and 36-cell context match
   `matchups.examples`; occupancy of other bases is not modelled. The module never imports the
   sibling and reads the export only in `main`.
@@ -116,6 +151,15 @@ $env:PYTHONPATH = "src"; python -m pesisresearch.joint_advance --export <BEFORE>
 `--common-with` also accepts a parquet or CSV key list with the six `ROW` columns. Both runs
 fit and score on the same rows; their metrics differ only through labels and IDs.
 
+Training vs evaluation eligibility after the #6 trailing-skip fix (export AFTER first; one run
+suffices, the design fits both histories):
+
+```powershell
+$env:PYTHONPATH = "src"; python -m pesisresearch.joint_advance --export <AFTER>/outcomes.parquet --common-with <BEFORE>/outcomes.parquet --first 2023 --last 2026 --out <DIR>
+```
+
+`--no-design` skips the 2 x 6 design (it fits 2 trainings x 2 models per origin and fold).
+
 Outputs:
 
 * `metrics.csv`: year (fold or "all"), origin, model, n, positives, log_loss, brier, auc, ece,
@@ -132,6 +176,12 @@ Outputs:
   only_other[, outcome_changed, batter_id_changed]); with a second export also
   `transitions.csv` (year, origin, reason_export, reason_other, n). All metrics then refer to
   the common rows only.
+* With a second export also `shifts.csv` (year, origin, status, reason, detail, normalized, n,
+  export_success, export_failure, export_hold, export_unresolved, export_absent, the same five
+  `other_*`, success, failure, export_rate, other_rate, rate), `design.csv` (year, origin,
+  train, test, model, train_n, n, positives, log_loss, brier, auc, ece, accuracy, predicted,
+  observed, intercept, slope) and `design_skipped.csv` (year, origin, export, other, reason).
+  These use the full eligible sets, not only the common rows.
 * `report.md` and `manifest.json`.
 
 ## Provisional historical baseline
@@ -150,3 +200,24 @@ These are event outcomes only. No match improvement or significance is establish
 second and third samples are expected to come mainly from the isolation requirement;
 `funnel.csv` gives the counts (not yet run on the archive). After the runner-outcomes changes (kunnari attribution, batter-ID changes) compare
 the two exports with `--common-with` before reading any difference as a model effect.
+
+### Provisional eligibility shift (runner-outcomes 9666902 vs earlier export)
+
+Recorded from the owner's run on PR head 2330dfe (PR #7 comment). Provisional and pooled;
+nothing was retuned against these seasons (priors, models, folds and eligibility rules are
+unchanged).
+
+* The updated export retained 43,953 eligible records versus 46,811 before. All 2,858 removed
+  records were classified batter_changed; 2,829 of them belong to otherwise clean trailing-skip
+  groups, and only 36 / 2,858 (1.26%) had previously been successful advances or scores. The
+  eligibility shift is therefore strongly outcome-dependent.
+* On common held-out keys with identical outcomes, each version fitted on its own eligible
+  earlier history, full joint log loss before -> after was 0.662981 -> 0.656158 on first
+  (26,276 rows), 0.606767 -> 0.605738 on second (1,973) and 0.664422 -> 0.664837 on third
+  (1,214). This mixes a training-eligibility effect with a common test set that itself is
+  selected on post-forecast events, so it is not a model improvement.
+* Next: after the #6 trailing-skip normalization, rerun with the AFTER export first and read
+  `shifts.csv` (lost/gained by year, origin, reason, prior label) and `design.csv` (train
+  export vs other on identical test keys, plus the full old and new sets and the `recovered`
+  subgroup) before interpreting any difference.
+

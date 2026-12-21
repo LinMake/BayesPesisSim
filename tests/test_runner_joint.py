@@ -357,6 +357,119 @@ class JointAdvanceTests(unittest.TestCase):
         self.assertEqual(t[("kept", "absent")], 1)
         self.assertEqual(t.sum(), 5)
 
+    def test_skip_audit_columns_are_known(self):
+        # runner_outcomes round 3: trailing-skip audit columns are never read as flags.
+        rows = [record("advance", appearance=i, reason="") for i in range(1, 5)]
+        records = pd.DataFrame(rows).assign(skips=[0, 1, 2, 0], normalized=[False, True, True,
+                                                                             False])
+        records = records.astype(dict(skips="int8", normalized=bool))
+        self.assertTrue({"skips", "normalized"} <= ja.KNOWN)
+        self.assertTrue(ja.flags(records).empty)
+        frame, counts = ja.adapt(records)
+        self.assertEqual(len(frame), 4)
+        self.assertEqual(counts.reason.tolist(), ["kept"])
+        f = ja.funnel(records).set_index("step")
+        self.assertEqual(f.loc["flagged", "overlapping"], 0)
+        self.assertNotIn("flagged:skips", f.index)
+        self.assertNotIn("flagged:normalized", f.index)
+
+    def test_shifts(self):
+        old = pd.DataFrame([
+            record("advance", appearance=1),
+            record("out", appearance=2),
+            record("out", appearance=3),
+            record("score", appearance=4),
+            record("unresolved", appearance=5, quarantined=True, reason="batter_changed"),
+            record("hold", appearance=6),
+            record("advance", appearance=7, year=2025, origin=2),
+        ])
+        new = old.copy()
+        lost = ["unresolved", True, "batter_changed"]
+        new.loc[2, ["resolution", "quarantined", "reason"]] = lost
+        new.loc[3, ["resolution", "quarantined", "reason"]] = lost
+        new.loc[4, ["resolution", "quarantined", "reason"]] = ["out", False, ""]
+        new = new.assign(skips=np.int8(0), normalized=False)
+        new.loc[4, ["skips", "normalized"]] = [1, True]
+        new = pd.concat([new[new.appearance != 7], pd.DataFrame([
+            record("advance", appearance=8, skips=0, normalized=False)])])
+        s = ja.shifts(new, old)
+        self.assertEqual(list(s.columns[:6]), ja.SHIFT_KEYS)
+        self.assertEqual(s.n.sum(), 8)
+        for side in ["export", "other"]:
+            cols = [f"{side}_{c}" for c in ja.CLASSES]
+            np.testing.assert_array_equal(s[cols].sum(axis=1), s.n)
+        t = ja.summary(s).set_index("status")
+        self.assertEqual(t.n.to_dict(), dict(gained=2, lost=3, neither=1, retained=2))
+        # Lost records are rated on their prior label: score, advance (absent now) and out.
+        self.assertAlmostEqual(t.loc["lost", "rate"], 2 / 3)
+        self.assertAlmostEqual(t.loc["lost", "other_rate"], 2 / 3)
+        self.assertTrue(np.isnan(t.loc["lost", "export_rate"]))
+        self.assertEqual(t.loc["lost", "export_unresolved"], 2)
+        self.assertEqual(t.loc["lost", "export_absent"], 1)
+        # Gained: rated on the new label; the prior denominator stays explicit.
+        self.assertAlmostEqual(t.loc["gained", "rate"], 0.5)
+        self.assertEqual(t.loc["gained", "other_unresolved"], 1)
+        self.assertEqual(t.loc["gained", "other_absent"], 1)
+        self.assertTrue(np.isnan(t.loc["neither", "rate"]))
+        self.assertEqual(t.loc["neither", "export_hold"], 1)
+        self.assertAlmostEqual(t.loc["retained", "rate"], 0.5)
+        lost = s[s.status.eq("lost")].set_index(["year", "origin", "reason", "detail"])
+        self.assertEqual(lost.loc[(2024, 1, "quarantined", "batter_changed"), "n"], 2)
+        self.assertEqual(lost.loc[(2025, 2, "absent", "none"), "n"], 1)
+        gained = s[s.status.eq("gained")].set_index("normalized")
+        self.assertEqual(gained.loc[True, "reason"], "quarantined")
+        self.assertEqual(gained.loc[True, "detail"], "batter_changed")
+        self.assertEqual(gained.loc[False, "reason"], "absent")
+        by = ja.summary(s, ["year", "status"])
+        self.assertEqual(by.n.sum(), 8)
+        self.assertEqual(by[by.year.eq(2025)].status.tolist(), ["lost"])
+
+    def test_eligibility_design(self):
+        frame, _ = crossed(11, years=range(2021, 2026), per_year=600)
+        frame = frame.assign(period=0, inning=1, turn=0, appearance=np.arange(len(frame)))
+        # BEFORE loses every tenth failure (selection on outcome); one common outcome differs.
+        before = frame[~((frame.outcome == 0) & (frame.index % 10 == 0))].copy()
+        flip = before.index[before.year.eq(2024)][0]
+        before.loc[flip, "outcome"] = 1 - before.loc[flip, "outcome"]
+        normalized = frame.loc[[frame.index[frame.year.eq(2025)][1]], ja.ROW]
+        m, skipped = ja.eligibility(frame, before, years=[2021, 2024, 2025], recovered=normalized)
+        self.assertEqual(set(skipped.year), {2021})
+        self.assertEqual(set(m.train), {"export", "other"})
+        self.assertEqual(set(m.test), set(ja.TESTS))
+        self.assertEqual(set(m.model), {"Context", "Defense"})
+        a = m[m.year.astype(str).eq("all")].set_index(["origin", "train", "test", "model"])
+        for origin in [1, 2, 3]:
+            for t in ja.TESTS:
+                # Both trainings score identical rows.
+                self.assertEqual(a.loc[(origin, "export", t, "Defense"), "n"],
+                                 a.loc[(origin, "other", t, "Defense"), "n"])
+        test = frame[frame.year.isin([2024, 2025])]
+        kept = before[before.year.isin([2024, 2025])]
+        n = a.xs(("export", "Defense"), level=["train", "model"]).groupby("test").n.sum()
+        self.assertEqual(n["export"], len(test))
+        self.assertEqual(n["other"], len(kept))
+        self.assertEqual(n["only_export"], len(test) - len(kept))
+        self.assertEqual(n["only_export"] + 1, n["recovered"])
+        self.assertEqual(n["common"], len(kept) - 1)
+        self.assertEqual(n["only_other"], 0)
+        removed = a.xs("only_export", level="test")
+        self.assertEqual(removed.positives.sum(), 0)
+        train_n = a.xs(("common", "Defense"), level=["test", "model"]).train_n
+        self.assertTrue((train_n.xs("export", level="train")
+                         > train_n.xs("other", level="train")).all())
+        # Identical exports: training and evaluation effects vanish.
+        same, _ = ja.eligibility(frame, frame.copy(), years=[2024])
+        x = same.set_index(["year", "origin", "test", "model", "train"]).log_loss.unstack()
+        np.testing.assert_allclose(x.export, x.other)
+        # Held-out labels never enter training.
+        later = before.year >= 2024
+        changed = before.assign(outcome=np.where(later, 1 - before.outcome, before.outcome))
+        b, _ = ja.eligibility(frame, changed, years=[2024], recovered=normalized)
+        c, _ = ja.eligibility(frame, before, years=[2024], recovered=normalized)
+        key = ["year", "origin", "train", "test", "model"]
+        sel = lambda d: d[d.test.isin(["export", "only_export"])].set_index(key).log_loss
+        pd.testing.assert_series_equal(sel(b), sel(c))
+
     def test_cli_common_with(self):
         frame, _ = crossed(10, years=range(2022, 2025), per_year=300)
         res = np.where(frame.outcome == 1, "advance", "out")
@@ -383,7 +496,15 @@ class JointAdvanceTests(unittest.TestCase):
             ja.main(["--export", str(old), "--common-with", str(keys), "--first", "2023",
                      "--last", "2024", "--out", str(out), "--no-marginal"])
             keyed = pd.read_csv(out / "common.csv")
-        self.assertTrue({"funnel", "common", "transitions", "exclusions"} <= names)
+            design = pd.read_csv(out / "design.csv")
+            shifted = pd.read_csv(out / "shifts.csv")
+        expect = {"funnel", "common", "transitions", "exclusions", "shifts", "design"}
+        self.assertTrue(expect | {"design_skipped"} <= names)
+        self.assertEqual(set(design.test), set(ja.TESTS))
+        lost = ja.summary(shifted).set_index("status")
+        self.assertEqual(lost.loc["lost", "n"], 25)
+        self.assertEqual(lost.loc["lost", "export_absent"] + lost.loc["lost", "export_success"]
+                         + lost.loc["lost", "export_failure"], 25)
         self.assertEqual(report.only_other.sum(), 25)
         self.assertEqual(report.only_export.sum(), 0)
         moves = moves.groupby(["reason_export", "reason_other"]).n.sum()

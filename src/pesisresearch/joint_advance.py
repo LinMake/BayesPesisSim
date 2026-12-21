@@ -58,6 +58,14 @@ KNOWN = set(EXPORT) | {"sequence", "batter", "outs_start", "start_mask", "attemp
 KNOWN |= {"reason", "evidence", "labels", "third_out", "unaligned", "marker", "kunnari"}
 KNOWN |= {"batters", "state_batter", "date", "team", "offense", "home", "s", "t", "runs"}
 KNOWN |= {"made", "mask"}
+# Trailing-skip normalization audit of runner_outcomes (round 3): `skips` (int8) trimmed skip
+# plays and `normalized` (bool) = skips > 0. A normalized record passed every other check.
+KNOWN |= {"skips", "normalized"}
+# Label classes of the comparison report: classified success / failure and the unclassified rest.
+CLASSES = ["success", "failure", "hold", "unresolved", "absent"]
+# Test sets of the eligibility design (see `eligibility`).
+SHIFT_KEYS = ["year", "origin", "status", "reason", "detail", "normalized"]
+TESTS = ["common", "export", "other", "only_export", "only_other", "recovered"]
 # Appearance-level kunnari evidence reported (overlapping only) in the funnel.
 EVIDENCE = ["unaligned", "contradicted"]
 FLAG = re.compile(r"quarantin|ambig|flag|conflict|suspect|chang|mismatch|attribut|kunnari|warn")
@@ -285,6 +293,89 @@ def transitions(records, other):
     return z.groupby(by, dropna=False).size().rename("n").reset_index()
 
 
+def _states(records):
+    """Per record: ROW, year, adapter reason, export `reason` text (detail), label class and
+    `normalized` (False without the column)."""
+    r, failures, *_ = screen(records)
+    detail = r["reason"].fillna("").astype(str).str.strip() if "reason" in r else ""
+    norm = r["normalized"].fillna(False).astype(bool) if "normalized" in r else False
+    cls = r.resolution.map(dict(LABELS, hold="hold", unresolved="unresolved"))
+    cls = cls.replace({1: "success", 0: "failure"})
+    detail = pd.Series(detail, index=r.index).replace("", "none")
+    return r[ROW + ["year"]].assign(
+        reason=first_failure(failures), detail=detail, label=cls, normalized=norm
+    )
+
+
+def shifts(records, other):
+    """Gained and lost eligible records with success rates, keyed by ROW.
+
+    With --export AFTER and other BEFORE: status is retained (eligible in both), gained (only in
+    export), lost (only in other) or neither. `reason` and `detail` (export `reason` text, "none"
+    if empty) are taken from the side that excludes the record ("kept" for retained, "absent" if
+    the record is missing there). `normalized` comes from the export, else from other. One row per
+    year, origin, status, reason, detail, normalized with n and, for each export, label counts
+    `<side>_<class>` over CLASSES (success = advance/score, failure = out/wound, hold,
+    unresolved, absent = no record), which sum to n, and `<side>_rate` = success / (success +
+    failure), NaN without classified rows. `success`, `failure` and `rate` count the label that
+    made the record eligible: the export label for retained and gained, the prior (other) label
+    for lost; zero and NaN for neither. Counts sum over groups; aggregate with `summary`.
+    """
+    x, y = _states(records), _states(other)
+    a, b = _normal(x, y)
+    cols = ["year", "reason", "detail", "label", "normalized"]
+    a = a.assign(**{f"{c}_export": x[c].to_numpy() for c in cols})
+    b = b.assign(**{f"{c}_other": y[c].to_numpy() for c in cols})
+    z = a.merge(b, on=ROW, how="outer", validate="1:1")
+    kx, ky = z.reason_export.eq("kept"), z.reason_other.eq("kept")
+    status = np.select([kx & ky, kx & ~ky, ~kx & ky], ["retained", "gained", "lost"], "neither")
+    # The side whose reason explains the status: other for gained (and for neither if the
+    # record is missing from the export), else the export.
+    side = (status == "gained") | ((status == "neither") & z.reason_export.isna())
+    pick = lambda c: z[f"{c}_other"].where(side, z[f"{c}_export"])
+    out = pd.DataFrame(
+        dict(
+            year=z.year_export.fillna(z.year_other),
+            origin=z.origin,
+            status=status,
+            reason=pick("reason").fillna("absent"),
+            detail=pick("detail").fillna("none").where(status != "retained", "none"),
+            normalized=z.normalized_export.fillna(z.normalized_other).astype(bool),
+        )
+    )
+    for s in ["export", "other"]:
+        label = z[f"label_{s}"].fillna("absent")
+        for c in CLASSES:
+            out[f"{s}_{c}"] = label.eq(c).astype(int)
+    # Eligible-side label: the prior (other) label for lost records, none for neither.
+    for c in ["success", "failure"]:
+        out[c] = out[f"export_{c}"].where(status != "lost", out[f"other_{c}"])
+        out[c] = out[c].where(status != "neither", 0)
+    by = SHIFT_KEYS
+    g = out.assign(n=1).groupby(by, dropna=False).sum().reset_index()
+    g["year"] = g.year.astype("Int64")
+    if pd.api.types.is_float_dtype(g.origin):
+        g["origin"] = g.origin.astype("Int64")
+    counts = [f"{s}_{c}" for s in ["export", "other"] for c in CLASSES]
+    return _rates(g[by + ["n", *counts, "success", "failure"]].copy())
+
+
+def _rates(table):
+    rate = lambda s, f: (s / (s + f)).where(s + f > 0)
+    for s in ["export", "other"]:
+        table[f"{s}_rate"] = rate(table[f"{s}_success"], table[f"{s}_failure"])
+    table["rate"] = rate(table.success, table.failure)
+    return table
+
+
+def summary(table, by=("status",)):
+    """Sum a `shifts` table over the given columns (e.g. ["year", "status"] or ["origin",
+    "status", "reason"]) and recompute the rates from the summed counts."""
+    by = list(by)
+    counts = [c for c in table.columns if c not in SHIFT_KEYS and not c.endswith("rate")]
+    return _rates(table.groupby(by, dropna=False)[counts].sum()).reset_index()
+
+
 def design(frame, levels):
     """Sparse one-hot design: intercept, then each block. Unseen levels get an all-zero row."""
     n = len(frame)
@@ -494,6 +585,76 @@ def evaluate(frame, years=YEARS, fields=FIELDS, scales=None, bins=10, compare=Tr
     return result
 
 
+def _member(frame, keys):
+    """Boolean array: rows of frame whose ROW key occurs in keys."""
+    if keys is None or not len(keys) or frame.empty:
+        return np.zeros(len(frame), bool)
+    a, b = _normal(frame, keys)
+    return pd.MultiIndex.from_frame(a).isin(pd.MultiIndex.from_frame(b))
+
+
+def eligibility(frame, other, years=YEARS, fields=FIELDS, scales=None, recovered=None, bins=10):
+    """Separate the effect of training eligibility from that of evaluation eligibility.
+
+    frame and other are two adapted exports (with --export AFTER, other BEFORE). For each origin
+    and fold year, the Context and full models are fitted on frame's earlier rows (train
+    "export") and on other's earlier rows (train "other"), and both fits score every test set
+    (TESTS) of that fold: common (keys eligible in both with the same outcome; frame's row),
+    export, other, only_export, only_other, and recovered (frame rows in only_export or whose
+    key is in `recovered`, e.g. records with `normalized`). A fold is used only when both
+    training sets have history, so both fits always score identical rows. Train effect: compare
+    trains on one test set; evaluation effect: compare test sets under one train.
+
+    Returns (metrics, skipped). metrics: year (fold or "all"), origin, train, test, model,
+    train_n (rows fitted; summed over folds for "all") and the `score` columns; empty test sets
+    have n = 0 and NaN metrics. skipped: year, origin, export, other (history rows), reason.
+    """
+    a, b = _normal(frame, other)
+    b = b.assign(_y=other.outcome.to_numpy())
+    m = a.merge(b, on=ROW, how="left", validate="1:1")
+    in_other = m._y.notna().to_numpy()
+    same = in_other & (m._y.to_numpy() == frame.outcome.to_numpy())
+    in_frame = _member(other, frame)
+    sets = dict(
+        common=frame[same],
+        export=frame,
+        other=other,
+        only_export=frame[~in_other],
+        only_other=other[~in_frame],
+        recovered=frame[~in_other | _member(frame, recovered)],
+    )
+    full = MODELS[len(fields)] if list(fields) == FIELDS else "+".join(["Context", *fields])
+    models = [("Context", []), (full, list(fields))]
+    trains = dict(export=frame, other=other)
+    rows, skipped, pooled = [], [], {}
+    for origin in sorted(set(frame.origin) | set(other.origin)):
+        for year in years:
+            hist = {k: t[(t.origin == origin) & (t.year < year)] for k, t in trains.items()}
+            if any(h.empty for h in hist.values()):
+                n = {k: len(h) for k, h in hist.items()}
+                skipped.append(dict(year=year, origin=origin, **n, reason="no_history"))
+                continue
+            for train, h in hist.items():
+                for name, f in models:
+                    model = fit(h, f, scales)
+                    for test, t in sets.items():
+                        t = t[(t.origin == origin) & (t.year == year)]
+                        key = (origin, train, test, name)
+                        p = predict(model, t)
+                        y = t.outcome.to_numpy()
+                        rows.append((year, *key, len(h), y, p))
+                        old = pooled.get(key, (0, [], []))
+                        pooled[key] = (old[0] + len(h), old[1] + [y], old[2] + [p])
+    for (origin, train, test, name), (n, y, p) in pooled.items():
+        rows.append(("all", origin, train, test, name, n, np.concatenate(y), np.concatenate(p)))
+    out = []
+    for year, origin, train, test, name, n, y, p in rows:
+        head = dict(year=year, origin=origin, train=train, test=test, model=name, train_n=n)
+        out.append(dict(head, **score(y, p, bins)[0]))
+    skipped = pd.DataFrame(skipped, columns=["year", "origin", "export", "other", "reason"])
+    return pd.DataFrame(out), skipped
+
+
 def read(path):
     """A parquet or CSV table."""
     path = Path(path)
@@ -513,7 +674,13 @@ def main(argv=None):
         help="Second export, or a parquet/CSV key list with game_id, period, inning, turn, "
         "appearance, origin: score only the eligible rows present in both",
     )
+    parser.add_argument(
+        "--no-design",
+        action="store_true",
+        help="With a second export: skip the training x evaluation eligibility design",
+    )
     args = parser.parse_args(argv)
+    years = range(args.first, args.last + 1)
     records = pd.read_parquet(args.export)
     frame, exclusions = adapt(records)
     extra = dict(exclusions=exclusions, funnel=funnel(records))
@@ -521,11 +688,18 @@ def main(argv=None):
         other = read(args.common_with)
         if "resolution" in other:
             extra["transitions"] = transitions(records, other)
-            other = adapt(other)[0]
+            extra["shifts"] = shifts(records, other)
+            prior = adapt(other)[0]
+            recovered = None
+            if "normalized" in records:
+                recovered = records.loc[records["normalized"].fillna(False).astype(bool), ROW]
+            if not args.no_design:
+                extra["design"], extra["design_skipped"] = eligibility(
+                    frame, prior, years, recovered=recovered
+                )
+            other = prior
         frame, extra["common"] = common(frame, other)
-    result = evaluate(
-        frame, range(args.first, args.last + 1), compare=not args.no_marginal
-    )
+    result = evaluate(frame, years, compare=not args.no_marginal)
     result.update(extra)
     if args.out:
         folder = Path(args.out)
@@ -544,10 +718,20 @@ def main(argv=None):
     m = result["metrics"]
     table = m[m.year.astype(str) == "all"].pivot(index="model", columns="origin", values="log_loss")
     scope = "Common eligible rows only.\n\n" if args.common_with else ""
+    text = "# Joint runner advancement (MAP)\n\n" + scope + "Pooled log loss by origin\n\n"
+    text += table.to_string() + "\n"
+    if "shifts" in result:
+        text += "\nEligibility shifts (rate of the eligible label; prior label for lost)\n\n"
+        text += summary(result["shifts"]).to_string() + "\n"
+    if "design" in result:
+        d = result["design"]
+        d = d[d.year.astype(str).eq("all") & d.model.ne("Context")]
+        pivot = d.pivot_table(index=["origin", "test"], columns="train", values="log_loss")
+        text += "\nFull-model pooled log loss by training eligibility (columns) and test set\n\n"
+        text += pivot.to_string() + "\n"
     out.finish(
-        "# Joint runner advancement (MAP)\n\n" + scope + "Pooled log loss by origin\n\n"
-        + table.to_string()
-        + "\n\nSuccess among classified resolutions. Exploratory, not a match feature.\n"
+        text + "\nSuccess among classified resolutions. Exploratory, not a match feature.\n"
+        "Provisional; restricting evaluation to retained cases selects on later events.\n"
     )
     return result
 
