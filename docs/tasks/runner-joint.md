@@ -17,3 +17,71 @@ Use Python 3.10 from a fresh clone. Run `python -m pip install -e .` and `python
 
 Use a new module under src/pesisresearch and a uniquely named test file. Leave sibling PRs unmerged. For cross-branch checks use a disposable worktree and record the exact revisions tested. If blocked by a sibling, document the missing interface and continue with an independent PR. Keep the draft open for review.
 
+
+
+## Implementation notes
+
+Module: `src/pesisresearch/joint_advance.py`. Tests: `tests/test_runner_joint.py`.
+
+* Frame (`COLUMNS`): year, game_id, origin (1-3), outs (0-2), slot (1-12), ctx = 12 * outs +
+  slot - 1, batter, runner, pitcher, opp, outcome, plus period, inning, turn, appearance for
+  traceability. Outcome is success among classified resolutions, not attempt probability.
+* `adapt(records)` maps the runner-outcomes export (`runner_outcomes.link()` rows, checked
+  against revision 53b3f4b of research/runner-outcomes) to the frame. Used columns: game_id,
+  period, inning, turn, appearance, origin, runner, resolution, quarantined, isolated, linked,
+  year, outs (states), slot, state_batter (falls back to the replay `batter`), pitcher, opp and
+  usable. advance and score map to 1, out and wound to 0. Rows are excluded in this order and
+  counted by year, origin and reason: not_linked, not_usable, multi_runner, quarantined,
+  unresolved, hold, batter_mismatch (states and replay batter differ), missing_id,
+  invalid_context. `kept` counts the retained rows. Unknown resolutions or duplicate keys raise.
+  Only isolated starts are kept, so the eligibility set and 36-cell context match
+  `matchups.examples`; occupancy of other bases is not modelled. The module never imports the
+  sibling and reads the export only in `main`.
+* Model per origin: logit p = intercept + context + batter + runner + pitcher + opp. The
+  cumulative models are Context, Batter (+batter), Runner (+runner), Pitcher (+pitcher) and
+  Defense (+opp), each refitted in one shared likelihood. Gaussian priors with fixed scales
+  (`SCALES`, logit units): intercept 5, context 1, batter 0.25, runner 0.35, pitcher 0.2,
+  opp 0.2. Design matrices are `scipy.sparse` one-hot blocks.
+* Estimation is MAP, not a posterior approximation: L-BFGS-B with the analytic gradient on the
+  mean penalized negative log likelihood. A fit whose final gradient max norm exceeds 1e-5
+  raises ValueError (`strict=False` returns it with `converged=False`). `fits` reports
+  iterations, gradient, objective and convergence. The effect `sd` is a diagonal Laplace
+  curvature that ignores posterior correlation; descriptive only.
+* Identifiability: each block is centred on its training row-weighted mean and the shift moves
+  to the intercept, which leaves training predictions unchanged. Unseen contexts and players get
+  zero, the exposure-weighted average training level. Effects that always co-occur are not
+  separable. A pitcher who only pitches for one opponent is split from that defense by the prior
+  variances alone (MAP ratio 0.2^2 : 0.2^2), so only pitcher + opp is identified; the same holds
+  for runner/batter pairs that never vary. Effects are associations that include tactics and
+  selection into attempts, not causal speed or arm strength.
+* `evaluate(frame, years=2023..2026)` fits each origin strictly on years before the fold and
+  scores every model on the same test rows. `Marginal` uses `matchups.fit` unchanged
+  (separately estimated batter, runner and pitcher effects on its smoothed outs x slot
+  background) on the same training rows, summed on the logit scale. Folds without history are
+  listed in `skipped`. Metrics come from `metrics.binary`: log loss, Brier, AUC, ECE, accuracy,
+  calibration intercept and slope, mean predicted and observed. One-class samples report NaN AUC
+  and calibration; empty samples report NaN.
+
+### Private-data command (owner only)
+
+After running the runner-outcomes export:
+
+```powershell
+$env:PYTHONPATH = "src"; python -m pesisresearch.joint_advance --export <OUTPUT>/research/RunnerOutcomes_<stamp>/outcomes.parquet --first 2023 --last 2026
+```
+
+This writes a new `JointAdvance_<stamp>` research snapshot (or plain CSVs with `--out DIR`;
+`--no-marginal` skips the comparison):
+
+* `metrics.csv`: year (fold or "all"), origin, model, n, positives, log_loss, brier, auc, ece,
+  accuracy, predicted, observed, intercept, slope.
+* `calibration.csv`: bin, n, observed, predicted, year, origin, model.
+* `fits.csv`: year, origin, model, n, iterations, gradient, converged, objective, intercept,
+  `<field>_levels`, `<field>_spread`.
+* `coverage.csv`: year, origin, train, test, unseen_ctx, unseen_batter, unseen_runner,
+  unseen_pitcher, unseen_opp (fractions of test rows).
+* `effects.csv`: field, id, effect, sd, n, year, origin (full model, each fold).
+* `skipped.csv`: year, origin, n, reason. `exclusions.csv`: year, origin, reason, n.
+* `report.md` and `manifest.json`.
+
+Historical results are pending. The 2023-26 folds are exploratory.
