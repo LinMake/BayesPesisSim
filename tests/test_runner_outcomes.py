@@ -136,6 +136,77 @@ class RunnerOutcomeTests(unittest.TestCase):
         )
         self.assertEqual(fate(outcomes(p), 1).reason, "reappeared")
 
+    def test_kunnari_batter_stays_on_third(self):
+        # s=1 -> item 54: runner 5 scores from first with his own move, batter 9 hits a kunnari
+        # and stays on third. Two runs: one each, no double credit.
+        p = frame(play(1, (5, N, N), (N, N, 9), "eteni|löi kunnarin!", "5,9", runs=2))
+        x = fate(outcomes(p), 1)
+        self.assertEqual((x.resolution, x.dest, x.reason), ("score", 4, ""))
+        self.assertEqual((x.evidence, x.kunnari, x.marker), ("kunnari", 1, True))
+        self.assertFalse(x.quarantined)
+        # One run only: it is the batter's kunnari run, never the runner's.
+        p = frame(play(1, (5, N, N), (N, N, 9), "eteni|löi kunnarin!", "5,9", runs=1))
+        x = fate(outcomes(p), 1)
+        self.assertEqual((x.resolution, x.reason), ("unresolved", "run_shortfall"))
+        self.assertEqual(x.evidence, "kunnari")
+        # A departing runner without his own move label takes no run either.
+        p = frame(play(1, (5, N, N), (N, N, 9), "löi kunnarin!", "9", runs=2))
+        x = fate(outcomes(p), 1)
+        self.assertEqual((x.resolution, x.reason), ("unresolved", "unlinked_run"))
+        # s=3 -> item 62: one runner scores, the other is out, plus the batter's run.
+        p = frame(
+            play(1, (5, 6, N), (N, N, 9), "eteni|paloi|löi kunnarin!", "6,5,9", made=1, runs=2)
+        )
+        r = outcomes(p)
+        self.assertEqual(fate(r, 2).resolution, "score")
+        self.assertEqual(fate(r, 1).resolution, "out")
+        self.assertEqual(r.resolution.eq("score").sum(), 1)
+
+    def test_kunnari_without_support_credits_nobody(self):
+        # Marker aligned to someone other than the batter: the run may be the hitter's.
+        p = frame(play(1, (5, N, N), (N, N, 8), "eteni|löi kunnarin!", "5,8", runs=1))
+        x = fate(outcomes(p), 1)
+        self.assertEqual((x.resolution, x.reason), ("unresolved", "kunnari_contradicted"))
+        self.assertEqual((x.evidence, x.kunnari), ("contradicted", 0))
+        self.assertTrue(x.quarantined)
+        # Batter not on third after the play.
+        p = frame(play(1, (5, N, N), (N, N, N), "eteni|löi kunnarin!", "5,9", runs=2))
+        x = fate(outcomes(p), 1)
+        self.assertEqual((x.reason, x.evidence), ("kunnari_contradicted", "contradicted"))
+        # Marker that cannot be aligned: absent evidence, unresolved but not quarantined.
+        p = frame(play(1, (5, N, N), (N, N, 9), "eteni|löi kunnarin!", "9", runs=2))
+        x = fate(outcomes(p), 1)
+        self.assertEqual((x.reason, x.evidence), ("unaligned_actors", "unaligned"))
+        self.assertFalse(x.quarantined)
+        # A runner's own out stands whatever the kunnari evidence.
+        p = frame(play(1, (5, N, N), (N, N, 8), "paloi|löi kunnarin!", "5,8", made=1, runs=1))
+        self.assertEqual(fate(outcomes(p), 1).resolution, "out")
+
+    def test_batter_change_is_ambiguous(self):
+        # The replay batter changes from 9 to 8 inside one appearance. The kunnari would be
+        # verified for 8 on the second play, but which batter owns the run is not guessed.
+        p = frame(
+            play(1, (5, N, N), (5, N, N), "laiton", "", batter=9),
+            play(2, (5, N, N), (N, N, 8), "eteni|löi kunnarin!", "5,8", runs=2, batter=8),
+        )
+        x = fate(outcomes(p), 1)
+        self.assertEqual((x.resolution, x.reason), ("unresolved", "batter_changed"))
+        self.assertEqual((x.batters, x.batter), (2, 9))
+        self.assertTrue(x.quarantined)
+        # A plain own out in such an appearance is quarantined as well.
+        p = frame(
+            play(1, (5, N, N), (5, N, N), "laiton", "", batter=9),
+            play(2, (5, N, N), (8, N, N), "paloi", "5", made=1, batter=8),
+        )
+        self.assertEqual(fate(outcomes(p), 1).reason, "batter_changed")
+        # A missing batter ID on one play is not a change.
+        p = frame(
+            play(1, (5, N, N), (5, N, N), "laiton", "", batter=N),
+            play(2, (5, N, N), (9, N, N), "paloi", "5", made=1),
+        )
+        x = fate(outcomes(p), 1)
+        self.assertEqual((x.resolution, x.batters), ("out", 1))
+
     def test_compare_with_proxy(self):
         p = frame(
             play(1, (5, N, N), (9, N, N), "paloi", "5", made=1),
@@ -166,6 +237,8 @@ class RunnerOutcomeTests(unittest.TestCase):
         o = t["opportunities"]
         self.assertTrue(np.allclose(o.unknown_fraction, 0))
         self.assertEqual(o.n.sum(), len(rec))
+        self.assertTrue(rec.evidence.eq("none").all())
+        self.assertFalse(rec.marker.any())
 
 
 if __name__ == "__main__":

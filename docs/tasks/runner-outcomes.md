@@ -31,8 +31,9 @@ Module: `src/pesisresearch/runner_outcomes.py`. Tests: `tests/test_runner_outcom
   (1-3), 4 for score, 0 for out or wound, -1 for unresolved. `reason` says why a record is
   unresolved. The reasons are unaligned_actors, run_shortfall, terminal_clear,
   other_actor_out, unlinked_run, disappeared, snapshot_gap, reappeared, duplicate_runner and
-  conflict:<fates>. `evidence` lists the runner's own labels and the final base. `quarantined`
-  marks conflicting evidence.
+  conflict:<fates>, plus kunnari_contradicted and batter_changed (see below). `labels` lists
+  the runner's own labels and the final base (this column was called `evidence` in 53b3f4b).
+  `quarantined` marks conflicting evidence.
 * `attempt` is kept separate from the resolution. A runner's own move, wound or out (but not a
   pickoff, "paloi kärpäsenä") counts as confirmed, following the official tries in
   audit.compare. Non-attempt applies only to a runner who stays on his base through an
@@ -60,6 +61,61 @@ Module: `src/pesisresearch/runner_outcomes.py`. Tests: `tests/test_runner_outcom
 * These are training labels only. Nothing here feeds pre-match features, and no existing
   label definition changes.
 
+### Kunnari and batter-ID ambiguity (round 2)
+
+A batter who hits a kunnari ("löi kunnarin!") scores a run and stays on third. The play's runs
+are therefore split before any starting runner is credited. Per play, a marker is verified iff
+it is aligned (hitter.actors rules) to that play's `batter`, the batter is on third in the
+after snapshot, the play has `runs_added >= 1` and it is not the third out. A verified kunnari
+keeps one run for the batter. The remaining runs must cover every starting runner with his own
+move who left the snapshot, or nobody on that play is credited (run_shortfall). So the batter's
+run can never pass to a departing runner: a runner needs his own move label and a run left
+over after the batter's.
+
+The columns use the #1 export vocabulary, at appearance level:
+
+| column | type | meaning |
+|---|---|---|
+| `marker` | bool | any "löi kunnarin!" in the appearance |
+| `kunnari` | int8 | verified kunnari runs in the appearance (0 or 1) |
+| `evidence` | str | none, kunnari, unaligned or contradicted (worst play wins, in the order unaligned, contradicted, kunnari, none) |
+| `batters` | int8 | distinct non-missing replay batter IDs in the appearance |
+
+Mapping from evidence to a departing runner's record (his own out or wound always stands):
+
+| play evidence | runner record | reason | quarantined |
+|---|---|---|---|
+| none | unchanged rules | | |
+| kunnari | score if own move and runs - 1 cover all movers | run_shortfall or unlinked_run otherwise | no |
+| unaligned (absent) | unresolved | unaligned_actors | no |
+| contradicted (marker on another actor, batter not on third, no run or third out) | unresolved | kunnari_contradicted | yes |
+
+Batter-ID change: when the replay `batter` differs between plays of one grouped appearance
+(`batters > 1`; a missing ID is not a change), the attribution of runs, the kunnari check and
+the duplicate-runner check all depend on which batter is meant. Every record of that appearance
+is set to unresolved with reason batter_changed and quarantined, whatever its labels say. The
+record's `batter` stays the first play's ID. Priority: batter_changed, then duplicate_runner,
+then the per-runner reasons.
+
+### Entry into the #7 adapter
+
+Checked read-only against `joint_advance.adapt()` at #7 head 23955f3. It keeps only linked,
+usable, isolated, unquarantined advance/score/out/wound rows and counts the first failing
+check per year and origin in this order: not_linked, not_usable, multi_runner, quarantined,
+unresolved, hold, batter_mismatch, missing_id, invalid_context. Therefore:
+
+* batter_changed and kunnari_contradicted records never enter #7. Isolated ones are counted as
+  `quarantined` (multi-runner ones as `multi_runner`).
+* unaligned_actors, run_shortfall and unlinked_run records never enter. Isolated ones are
+  counted as `unresolved`.
+* A starting runner who scores alongside a verified kunnari enters as `score` (1).
+
+`compare()` `exclusions` counts each record by its own reason (by year, origin and isolation),
+so both quarantined groups are visible with counts in `exclusions.csv`. `adapt` reads none of
+the new columns. #7 changes that recognise unknown columns by name should treat `kunnari`,
+`marker`, `evidence`, `labels` and `batters` as known audit columns, not as flags: `kunnari=1`
+marks a verified, accepted play.
+
 ### Private-data command (owner only)
 
 ```powershell
@@ -68,7 +124,8 @@ $env:PYTHONPATH = "src"; python -m pesisresearch.runner_outcomes --first 2021 --
 
 This writes a new `RunnerOutcomes_<stamp>` research snapshot containing:
 
-* `outcomes.parquet`: RECORD plus the link columns.
+* `outcomes.parquet`: RECORD plus the link columns. RECORD adds `marker`, `kunnari`,
+  `evidence` and `batters` and renames the old `evidence` to `labels`.
 * `confusion.csv`, `opportunities.csv`, `exclusions.csv` and `multi.csv`.
 * `report.md` and `manifest.json`.
 

@@ -12,9 +12,17 @@ Replay vocabulary (bayespesissim.reconstruction.replay writes one name per feed 
   * wound: "haavoittui" (replay.play `removed`, audit.events `caught`). Not an out.
   * move: names starting with "eteni", "sai vapaataipaleen" or "karkasi" (replay text_runs).
     The destination word is not exported, so a move is located from the snapshots.
-  * HOMERUN: "löi kunnarin!" scores the batter (replay text_runs).
+  * HOMERUN: "löi kunnarin!" scores the batter (replay text_runs), who stays on third.
 Official point-attempt totals count successes, wounds and outs excluding pickoffs as tries
 (audit.compare batpe_tries). Only those own labels confirm an attempt here.
+
+Kunnari evidence uses the vocabulary of the #1 training export (`evidence`, `kunnari`,
+`marker`), evaluated per play: a marker is verified iff it is aligned to that play's batter, the
+batter is on third after the play, the play credits a run and is not the third out. A verified
+kunnari reserves one of the play's runs for the batter before any starting runner is credited.
+A marker that cannot be aligned or is contradicted never lets a departing runner take that run.
+A batter ID that changes between plays of one appearance makes every attribution ambiguous:
+all its records are quarantined with reason batter_changed instead of guessing.
 """
 from argparse import ArgumentParser
 import numpy as np
@@ -37,8 +45,12 @@ PLAYS = (
     + [b + "_after" for b in BASES]
 )
 RECORD = KEYS + ["sequence", "batter", "outs_start", "start_mask", "isolated", "origin", "runner"]
-RECORD += ["resolution", "attempt", "dest", "reason", "evidence", "quarantined", "third_out"]
-RECORD += ["unaligned"]
+RECORD += ["resolution", "attempt", "dest", "reason", "labels", "quarantined", "third_out"]
+RECORD += ["unaligned", "marker", "kunnari", "evidence", "batters"]
+# Shared with the #1 export, worst first: absent evidence, contradicted, verified, no marker.
+EVIDENCE = ["unaligned", "contradicted", "kunnari", "none"]
+# Reasons that quarantine a record (conflicting rather than missing evidence).
+QUARANTINE = ("reappeared", "duplicate_runner", "kunnari_contradicted", "batter_changed")
 # Safe join from states.parquet (hitter.evidence) for downstream event models.
 JOIN = ["year", "date", "outs", "slot", "batter", "pitcher", "team", "opp", "offense", "home"]
 JOIN += ["s", "t", "runs", "made", "mask", "usable"]
@@ -75,12 +87,38 @@ def where(snap, runner):
     return snap.index(runner) + 1 if runner in snap else 0
 
 
+def kunnari(row, labels):
+    """Kunnari evidence of one play: "none", "kunnari", "unaligned" or "contradicted"."""
+    if HOMERUN not in str(row.actions).split("|"):
+        return "none"
+    if labels is None:
+        return "unaligned"
+    hitters = [who for l, who in labels if l == HOMERUN]
+    after = bases(row, "after")
+    runs = 0 if pd.isna(row.runs_added) else int(row.runs_added)
+    ok = (
+        hitters == [ident(row.batter)]
+        and where(after, hitters[0]) == 3
+        and runs >= 1
+        and not (row.outs_added > 0 and row.outs_after >= 3)
+    )
+    return "kunnari" if ok else "contradicted"
+
+
 def scorers(row, labels):
-    """People credited with a run on one play. None when runs cannot cover them all."""
+    """Starting runners credited with a run on one play, and the play's kunnari evidence.
+
+    A verified kunnari keeps one run for the batter. The rest must cover every own mover who
+    left the snapshot, otherwise nobody is credited (None). Unaligned or contradicted kunnari
+    evidence credits nobody: that run could be the batter's.
+    """
+    status = kunnari(row, labels)
+    if labels is None or status in ("unaligned", "contradicted"):
+        return None, status
     before, after = bases(row, "before"), bases(row, "after")
     own = {}
     for l, who in labels:
-        own.setdefault(who, set()).add(kind(l) if l != HOMERUN else "homerun")
+        own.setdefault(who, set()).add(kind(l))
     found = {
         p
         for p in before
@@ -89,23 +127,23 @@ def scorers(row, labels):
         and "move" in own.get(p, ())
         and not own[p] & {"out", "wound"}
     }
-    batter = ident(row.batter)
-    if batter is not None and "homerun" in own.get(batter, ()):
-        found.add(batter)
     runs = 0 if pd.isna(row.runs_added) else int(row.runs_added)
-    return found if len(found) <= runs else None
+    runs -= status == "kunnari"
+    return (found if len(found) <= runs else None), status
 
 
 def resolve(group):
     """Classify every starting runner of one appearance, ordered by sequence."""
     rows = list(group.sort_values("sequence").itertuples(index=False))
     start = bases(rows[0], "before")
-    batter = ident(rows[0].batter)
+    batters = {ident(r.batter) for r in rows} - {None}
     parsed = [pairs(r.actions, r.actors) for r in rows]
     live = any(
         s not in ("skip", "technical", "") for r in rows for s in str(r.actions).split("|")
     )
-    credit = [None if p is None else scorers(r, p) for r, p in zip(rows, parsed)]
+    credit, status = zip(*[scorers(r, p) for r, p in zip(rows, parsed)])
+    evidence = next(e for e in EVIDENCE if e in status + ("none",))
+    verified = sum(e == "kunnari" for e in status)
     out = []
     for origin, runner in enumerate(start, 1):
         if runner is None:
@@ -147,6 +185,8 @@ def resolve(group):
                 others = p is not None and any(kind(l) == "out" for l, who in p if who != runner)
                 if p is None:
                     reason = "unaligned_actors"
+                elif status[gone] == "contradicted":
+                    reason = "kunnari_contradicted"
                 elif c is None and kinds & {"move"}:
                     reason = "run_shortfall"
                 elif r.outs_added > 0 and r.outs_after >= 3:
@@ -159,9 +199,11 @@ def resolve(group):
                     reason = "disappeared"
         else:
             reason = reason or "snapshot_gap"
-        if start.count(runner) > 1 or runner == batter:
+        if start.count(runner) > 1 or runner in batters:
             reason = "duplicate_runner"
-        quarantined = bool(reason in ("reappeared", "duplicate_runner") or len(fates) > 1)
+        if len(batters) > 1:
+            reason = "batter_changed"
+        quarantined = bool(reason in QUARANTINE or len(fates) > 1)
         if len(fates) > 1 or fates & {"reverse", "move_without_progress"}:
             reason = reason or "conflict:" + "+".join(sorted(fates))
             quarantined = True
@@ -180,10 +222,14 @@ def resolve(group):
                 attempt=attempt,
                 dest=dest.get(resolution, -1),
                 reason=reason,
-                evidence="|".join(own) + f";final={final}",
+                labels="|".join(own) + f";final={final}",
                 quarantined=quarantined,
                 third_out=third,
                 unaligned=any(p is None for p in parsed),
+                marker=evidence != "none",
+                kunnari=verified,
+                evidence=evidence,
+                batters=len(batters),
             )
         )
     return out
@@ -208,7 +254,8 @@ def outcomes(plays):
                 )
             )
     frame = pd.DataFrame(records, columns=RECORD)
-    return frame.astype({"runner": "Int64", "batter": "Int64"})
+    types = {"runner": "Int64", "batter": "Int64", "kunnari": "int8", "batters": "int8"}
+    return frame.astype(types | {"marker": bool})
 
 
 def link(records, states):
