@@ -139,3 +139,6 @@ Then isolate [the original batter term and Reach](studies/reach-weight-method.md
 ## Reach weights and runner abilities
 
 See [matched results](studies/ability.md) and [reproduction steps](studies/ability-method.md).
+
+For sampled runners, see [historical runner validation](studies/runner-validation.md)
+and [joint player abilities and team defense](studies/joint-matches.md).

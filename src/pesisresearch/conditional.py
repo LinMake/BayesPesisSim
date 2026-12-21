@@ -204,6 +204,14 @@ def advance_accept(delta, mask, item):
 
 
 @njit(cache=True)
+def proposal_rate(probs, matchup, slot, outs, runner):
+    """Optional first-base joint probabilities follow the 13 owner shifts."""
+    if matchup is not None and matchup.shape[2] == 52 and outs < 3:
+        return matchup[0, slot, 13 + 13 * outs + runner]
+    return probs[slot, outs]
+
+
+@njit(cache=True)
 def turn(
     base,
     joker,
@@ -313,10 +321,12 @@ def turn(
         j = max(0, min(260, round((shift + theta[slot] + 0.65) * 200)))
         r = slot // 3
         u = np.random.random()
+        use_first = False
         # Three columns per intervention, ordered by base mask and then outs.
         if state % 8 == 1 or (probs.shape[1] == 6 and state % 8 == target):
             outs = state // 8 + 3 * int(state % 8 != 1)
-            q = probs[slot, outs]
+            q = proposal_rate(probs, matchup, slot, outs, owners[0])
+            use_first = state % 8 == 1 and q >= 0
             if q < 0:
                 q = rate[r, j, outs]
                 item = np.searchsorted(base[r, j, state], u, side="right")
@@ -342,11 +352,12 @@ def turn(
                 delta, mask, item
             ):
                 u = np.random.random()
-                if state % 8 == 1 and probs[slot, state // 8] >= 0:
+                # Retry the same proposal, including its runner identity.
+                if use_first:
                     item = choose(
                         intercept[r, j, state // 8],
                         slope[r, j, state // 8],
-                        probs[slot, state // 8],
+                        q,
                         u,
                     )
                 else:
