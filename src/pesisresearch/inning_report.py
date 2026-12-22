@@ -30,7 +30,7 @@ def main():
     compare("InningPolicy", "InningComparison", MODELS, pairs)
 
 
-def compare(label, report, models, pairs, diagnostics=None):
+def compare(label, report, models, pairs, diagnostics=None, clocks=()):
     out = Snapshot(report)
 
     def read(key, folder):
@@ -49,7 +49,7 @@ def compare(label, report, models, pairs, diagnostics=None):
         f = f"{year}_FourthOpen.csv"
         if out.source(sim / f).read_bytes() != out.source(archive / f).read_bytes():
             raise ValueError("Control changed")
-    validate_structure(out, read, save, g, audit, models)
+    validate_structure(out, read, save, g, audit, models, clocks)
     if diagnostics:
         diagnostics(read, save, audit)
     data = read("sequences", audit)

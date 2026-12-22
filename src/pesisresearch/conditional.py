@@ -302,6 +302,23 @@ def out_accept(policy, inning, band, slot, state, item):
 
 
 @njit(cache=True)
+def debit_jump(stage, remaining, offset, anchored):
+    """Only debit within-half gaps in the new skip and pair experiments."""
+    if stage == 4 or (stage >= 5 and not anchored):
+        return offset, remaining
+    gap = min(offset, remaining - 1)
+    return gap, remaining - gap
+
+
+@njit(cache=True)
+def after_pair(stage, remaining, prior, runs):
+    if runs // 2 == prior // 2:
+        return remaining
+    # 151 is beyond the turn loop. Stages 4 and 5 isolate pre-pair limits.
+    return 151 if stage in (4, 5) else 9
+
+
+@njit(cache=True)
 def turn(
     base,
     joker,
@@ -324,6 +341,7 @@ def turn(
     tracking=None,
     key=0,
     inning_policy=None,
+    clock=0,
 ):
     intercept, slope, confirmed, rate = extra
     state = 0
@@ -340,6 +358,7 @@ def turn(
     owners = np.full(3, 12, np.int64)
     scratch = np.empty(3, np.int64)
     for appearance in range(150):
+        capacity = remaining
         band = sequence_band(appearance)
         prior_cursor = cursor
         anchored = regular > 0
@@ -354,11 +373,6 @@ def turn(
                 # possibility that all three jokers have already batted.
                 idx = inning_choice(joker[pos, cursor], inning_policy[2][appearance, used, 0],
                                     inning_policy[3][appearance, used, 0], u)
-                action = idx + 1 if idx < 3 and not used & (1 << idx) else 0
-                # Pack the four inning x 150 appearance x eight mask x four
-                # action counts across the existing twelve scratch rows.
-                cell = ((inning * 150 + appearance) * 8 + used) * 4 + action
-                totals[cell // 1600, 355 + cell % 1600] += 1
             else:
                 idx = inning_choice(joker[pos, cursor], inning_policy[2][inning, pos, cursor],
                                     inning_policy[3][inning, pos, cursor], u)
@@ -408,7 +422,10 @@ def turn(
                     ):
                         cutoff = pressure[regular, 15317 + 81 * (state // 8) + 9 * cursor + idx]
                     if u < cutoff:
-                        if rotation:
+                        if clock >= 4:
+                            idx, remaining = debit_jump(clock, remaining, idx, anchored)
+                            jumped = idx
+                        elif rotation:
                             idx = min(idx, remaining - 1)
                             jumped = idx
                             # Sensitivity: keep the actual opening choice, but
@@ -426,6 +443,12 @@ def turn(
             slot = cursor
             resume = False
             cursor = (cursor + 1) % 9
+        if inning_policy is not None and inning_policy[2].shape[0] == 150:
+            # Record actual choices, including forced calls. Pack the four
+            # inning x 150 appearance x eight mask x four action counts.
+            action = slot - 8 if slot >= 9 else 0
+            cell = ((inning * 150 + appearance) * 8 + before) * 4 + action
+            totals[cell // 1600, 355 + cell % 1600] += 1
         # Audit before the current batter consumes a slot. No random draws here.
         if totals.shape[1] > 3 and state & 4:
             for i in range(3):
@@ -648,10 +671,20 @@ def turn(
         state = item % 25
         prior = runs
         runs += item // 25
-        if rotation and runs // 2 > prior // 2:
-            remaining = 9
+        if rotation:
+            remaining = after_pair(clock, remaining, prior, runs)
         won = need >= 0 and runs >= need
         exhausted = rotation and remaining == 0 and used == 7
+        if clock >= 4:
+            i = 1955 + 7 * inning
+            row = totals[min(appearance, 11)]
+            row[i] += 1
+            row[i+1] += capacity == 0
+            row[i+2] += jumped if anchored else 0
+            row[i+3] += runs // 2 - prior // 2
+            row[i+4] += exhausted and state != 24 and not won
+            row[i+5] += exhausted and state == 24
+            row[i+6] += exhausted and state != 24 and not won and prior >= 2
         if state == 24 or won or exhausted:
             if totals.shape[1] >= 116 and inning < 4:
                 if won:
@@ -728,9 +761,15 @@ def games(
         if matchups.shape[-1] == 40:
             width = 155
     if inning_policy is not None:
-        if width != 155 or choices is None or audit != 2 or rule != 2:
+        if width != 155 or choices is None or audit != 2 or rule not in (2, 4, 5, 6):
             raise ValueError("Inning policy requires the tracked FourthOpen branch")
         width = 1955 if inning_policy[2].shape[0] == 150 else 355
+        if rule >= 4:
+            if width != 1955:
+                raise ValueError("Clock requires joker availability counters")
+            width += 28
+    elif rule >= 4:
+        raise ValueError("Clock requires the audited branch")
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
@@ -801,6 +840,7 @@ def games(
                                 tracking,
                                 key,
                                 inning_policy,
+                                rule if rule >= 4 else 0,
                             )
                             if side:
                                 j = cursor

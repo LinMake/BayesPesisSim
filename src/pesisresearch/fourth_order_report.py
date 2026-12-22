@@ -14,7 +14,7 @@ from .structure_report import observed, summarize
 from .reach_order_report import summarize as opening_summary
 
 
-def validate_structure(out, read, save, g, audit, models=MODELS):
+def validate_structure(out, read, save, g, audit, models=MODELS, clocks=()):
     states = pd.read_parquet(out.source(MODEL / "states.parquet"))
     tags, _ = second_sources(out, 3)
     games = matches()
@@ -33,10 +33,12 @@ def validate_structure(out, read, save, g, audit, models=MODELS):
             np.testing.assert_allclose(z[0, 90:114].sum(), len(ids))
             np.testing.assert_allclose(z[:3, 66:73].sum(), 12 * len(ids))
             np.testing.assert_allclose(z[:, 33:57].sum(), z[:, 73].sum())
-            if z[:, 115].sum() or z[:3, 114].sum():
+            if (name not in clocks and z[:, 115].sum()) or z[:3, 114].sum():
                 raise ValueError("Unexpected rotation or early stop")
             series[name] = summarize(z)
             series[name]["chase_stops", 0] = z[3, 114]
+            if clocks:
+                series[name]["clock_stops", 0] = z[:, 115].sum()
         for metric, i in series[models[0]]:
             rows.append(dict(year=year, metric=metric, bin=i,
                              **{m: s.get((metric, i), np.nan) for m,s in series.items()}))
