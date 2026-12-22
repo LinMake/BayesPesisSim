@@ -283,6 +283,54 @@ class PredictTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             predict(self.model, q.drop(columns="left"), [.4], enabled=True)
 
+    def test_reported_mixed_batch_only_moves_population_row(self):
+        """Follow-up on 0d8bbb7e: explicit query context outside the population is ignored."""
+        x = pd.DataFrame([dict(
+            game_id=1, period=0, inning=0, turn=0, appearance=1, origin=3, year=2024, outs=0,
+            slot=1, mask=4, s=4, isolated=True, linked=True, usable=True, quarantined=False,
+            unaligned=False, evidence='none', batter=101, state_batter=101, runner=202,
+            opp=401, pitcher=301, attempt='confirmed', resolution='score', attempt_y=1,
+            success_y=1, baseline_p=.5, prior=1, left=2)])
+        q = pd.concat([x, x.assign(appearance=2, attempt_y=0, success_y=np.nan, prior=0)],
+                      ignore_index=True)
+        test = pd.concat([x, x.assign(origin=1, mask=1, s=1), x.assign(period=2),
+                          x.assign(inning=4)], ignore_index=True)
+        before = test.copy()
+        out = predict(fit(q, 2025), test, np.full(4, .4), True)
+        pd.testing.assert_frame_equal(test, before)
+        self.assertAlmostEqual(out[0], .41462978, places=7)
+        self.assertEqual(out[1:].tolist(), [.4, .4, .4])
+        # Moving the population row to the end changes nothing for the others.
+        out2 = predict(fit(q, 2025), test.iloc[[1, 2, 3, 0]], np.full(4, .4), True)
+        np.testing.assert_array_equal(out2, out[[1, 2, 3, 0]])
+
+    def test_query_context_is_optional_and_partial(self):
+        base = np.full(7, .4)
+        q = pd.DataFrame(dict(prior=1, left=1, origin=[3, 3, 2, np.nan, 3, 3, 3],
+                              mask=[4, np.nan, 2, np.nan, 6, np.nan, 4],
+                              s=[12, 4, np.nan, np.nan, np.nan, 13, np.nan],
+                              period=[1, 0, 0, 0, 0, 0, np.nan],
+                              inning=[3, np.nan, 0, 0, 0, 0, 5]))
+        out = predict(self.model, q, base, enabled=True)
+        ref = predict(self.model, q[["prior", "left"]], base, enabled=True)
+        # Rows 0, 1, 3 are in population or unknown; 2 origin, 4 mask, 5 s, 6 inning are not.
+        np.testing.assert_array_equal(out[[0, 1, 3]], ref[[0, 1, 3]])
+        self.assertGreater(ref[0], .4)
+        self.assertEqual(out[[2, 4, 5, 6]].tolist(), [.4]*4)
+        for column in ["origin", "mask", "s", "period", "inning"]:
+            single = q[["prior", "left", column]].iloc[[0]]
+            self.assertEqual(predict(self.model, single, [.4], True)[0], ref[0], msg=column)
+
+    def test_contradictory_query_context_rejected(self):
+        q = pd.DataFrame(dict(prior=[1], left=[1]))
+        for columns in [dict(origin=4), dict(mask=8), dict(origin=3, mask=1), dict(s=24),
+                        dict(mask=4, s=5), dict(outs=1, s=4), dict(period=-1),
+                        dict(inning=.5), dict(origin=True)]:
+            with self.assertRaises(ValueError, msg=str(columns)):
+                predict(self.model, q.assign(**columns), [.4], enabled=True)
+        # The inactive path stays a pure copy and never inspects the query.
+        self.assertEqual(predict(self.model, q.assign(origin=4), [.4]).tolist(), [.4])
+
     def test_bands_exported(self):
         self.assertEqual(BANDS, ("1", "2", "3", "4+"))
         self.assertEqual(self.model.beta.shape, (4,))

@@ -107,39 +107,45 @@ def _cutoff(cutoff_year):
     raise ValueError(f"cutoff_year must be an integer year, got {cutoff_year!r}")
 
 
-def _population(train):
-    """Classify past rows against the lone-runner-on-third regulation population.
+def _population(frame, required=True):
+    """Classify rows against the lone-runner-on-third regulation population.
 
     Returns (keep, reasons) where ``reasons`` maps each exclusion reason to a
     boolean mask; every excluded row is assigned to its first failing reason
     in the order origin, state, period, inning. Raises ValueError on
-    malformed or contradictory supplied state columns.
+    malformed or contradictory supplied context columns.
+
+    With ``required`` (training) origin, period and inning must be present
+    and complete. Without it (prediction) every context column is optional
+    and an absent column or missing value means unknown, which never
+    excludes a row.
     """
-    n = len(train)
-    origin = _integers(train["origin"], "origin", low=1, high=3)[0]
-    period = _integers(train["period"], "period", low=0)[0]
-    inning = _integers(train["inning"], "inning", low=0)[0]
+    n = len(frame)
 
-    def known(column, high):
-        if column not in train.columns:
+    def known(column, low, high, optional=True):
+        if column not in frame.columns:
             return np.zeros(n, np.int64), np.ones(n, bool)
-        return _integers(train[column], column, low=0, high=high, allow_missing=True)
+        return _integers(frame[column], column, low=low, high=high, allow_missing=optional)
 
-    mask, no_mask = known("mask", 7)
-    outs, no_outs = known("outs", 2)
-    s, no_s = known("s", 23)
+    origin, no_origin = known("origin", 1, 3, not required)
+    period, no_period = known("period", 0, None, not required)
+    inning, no_inning = known("inning", 0, None, not required)
+    mask, no_mask = known("mask", 0, 7)
+    outs, no_outs = known("outs", 0, 2)
+    s, no_s = known("s", 0, 23)
     if ((s % 8 != mask) & ~no_s & ~no_mask).any():
         raise ValueError("supplied s contradicts mask (s = 8*outs + mask)")
     if ((s // 8 != outs) & ~no_s & ~no_outs).any():
         raise ValueError("supplied s contradicts outs (s = 8*outs + mask)")
     mask = np.where(no_mask, s % 8, mask)
     no_mask = no_mask & no_s
-    if (((mask >> (origin - 1)) & 1 == 0) & ~no_mask).any():
+    if (((mask >> (np.maximum(origin, 1) - 1)) & 1 == 0) & ~no_mask & ~no_origin).any():
         raise ValueError("supplied mask has no runner on the origin base")
-    bad_origin = origin != 3
+    bad_origin = ~no_origin & (origin != 3)
     bad_state = ~bad_origin & ~no_mask & (mask != 4)
-    bad_period = ~bad_origin & ~bad_state & ~np.isin(period, REGULATION_PERIODS)
-    bad_inning = ~bad_origin & ~bad_state & ~bad_period & ~np.isin(inning, REGULATION_INNINGS)
+    bad_period = ~bad_origin & ~bad_state & ~no_period & ~np.isin(period, REGULATION_PERIODS)
+    bad_inning = (~bad_origin & ~bad_state & ~bad_period & ~no_inning
+                  & ~np.isin(inning, REGULATION_INNINGS))
     keep = ~(bad_origin | bad_state | bad_period | bad_inning)
     return keep, dict(origin=bad_origin, state=bad_state, period=bad_period, inning=bad_inning)
 
@@ -312,12 +318,20 @@ def predict(model, query, baseline, enabled=False):
 
     ``query`` needs ``prior`` (supplied simulated runs before the appearance)
     and ``left``; it is never reordered or mutated, and its index is ignored.
+    Optional context columns ``origin``, ``mask``, ``outs``, ``s``, ``period``
+    and ``inning`` are honored when present: a row whose known context is
+    outside the fitted population (origin != 3, mask != 4, period outside
+    0-1, inning outside 0-3) keeps its baseline exactly. Absent columns or
+    missing values mean unknown and do not block the offset, so the minimal
+    prior/left interface still works; the caller then owns eligibility.
+    Malformed or contradictory supplied context raises ValueError.
     ``baseline`` is the attempt probability per query row. When ``enabled``
-    is False the baseline is returned unchanged as float64. When enabled,
-    return expit(logit(baseline) + x * beta[band]). Baseline values of exactly
-    0 or 1, rows with missing prior or left, and bands with beta == 0 keep
-    the baseline value exactly. Pair resets and slot consumption are not
-    touched.
+    is False the baseline is returned unchanged as float64 without reading
+    the query. When enabled, return expit(logit(baseline) + x * beta[band]).
+    Baseline values of exactly 0 or 1, rows with missing prior or left,
+    out-of-population rows and bands with beta == 0 keep the baseline value
+    exactly. Each row depends only on its own values. Pair resets and slot
+    consumption are not touched.
     """
     p = np.asarray(baseline, dtype=np.float64).copy()
     if p.ndim != 1 or len(p) != len(query):
@@ -329,7 +343,7 @@ def predict(model, query, baseline, enabled=False):
         raise ValueError("baseline must be finite probabilities in [0, 1]")
     prior, gone_prior = _integers(query["prior"], "prior", low=0, allow_missing=True)
     left, gone_left = _integers(query["left"], "left", low=1, high=12, allow_missing=True)
-    usable = ~(gone_prior | gone_left)
+    usable = ~(gone_prior | gone_left) & _population(query, required=False)[0]
     shift = np.where(usable, parity(prior) * np.asarray(model.beta)[band(np.where(usable, left, 1))], 0.0)
     change = (shift != 0) & (p > 0) & (p < 1)
     p[change] = expit(logit(p[change]) + shift[change])
