@@ -109,6 +109,27 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(t.skip_status.tolist(), ["unknown_offset", "none"])
         self.assertFalse(t.quarantined.any())
 
+    def test_nullable_skip_markers(self):
+        # Review: an Int64 skip column holding pd.NA raised converting to NumPy float.
+        d = half([1], made=[3], end="three_outs")
+        d["skip"] = pd.array([pd.NA], dtype="Int64")
+        t = trace(d)
+        self.assertEqual(t.skip_status.tolist(), ["unknown_offset"])
+        self.assertTrue(t.offset_unknown.iloc[0] and np.isnan(t.skip.iloc[0]))
+        self.assertFalse(t.quarantined.any())
+        # Missing markers keep inferred/unknown semantics; given ones still confirm or conflict.
+        d = half([1, 4, 6], made=[0, 0, 3], end="three_outs")
+        d["skip"] = pd.array([pd.NA, pd.NA, 1], dtype="Int64")
+        t = trace(d)
+        self.assertEqual(t.skip_status.tolist(), ["unknown_offset", "inferred", "confirmed"])
+        d["skip"] = pd.array([pd.NA, 2, 0], dtype="Int64")
+        self.assertEqual(trace(d).skip_status.tolist(), ["unknown_offset", "confirmed", "conflict"])
+        d["skip"] = pd.Series([pd.NA, 2, None], dtype=object)
+        self.assertEqual(trace(d).skip_status.tolist(), ["unknown_offset", "confirmed", "inferred"])
+        d["skip"] = pd.array([pd.NA, 9, pd.NA], dtype="Int64")
+        with self.assertRaises(ValueError):
+            trace(d)
+
     def test_play_after_third_out_and_regular_overrun(self):
         d = half([1, 2, 3], made=[0, 3, 0])
         d.loc[2, ["outs", "s"]] = [0, 0]
@@ -282,6 +303,47 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(c.loc[9, "delta"], 0)
         self.assertEqual(c.loc[9, "reset_up"], -100)
         self.assertEqual(c.loc[9, "third_out"], 100)
+        np.testing.assert_allclose(c.residual, 0, atol=1e-12)
+
+
+    def test_no_matched_fixture_is_a_clear_error(self):
+        # Review: observed game 1 and simulated game 2 raised KeyError('observed').
+        d = pd.concat([half([1], made=[3], end="three_outs"),
+                       half([1], made=[3], end="three_outs", source="M", game=2)])
+        with self.assertRaisesRegex(ValueError, "No matched fixtures"):
+            compare(trace(d))
+
+    def test_simulated_only_stratum_is_excluded_not_zero(self):
+        # Review: an inning only the simulation plays has no reference denominator.
+        d = pd.concat([half([1], made=[3], end="three_outs"),
+                       half([1], made=[3], end="three_outs", source="M"),
+                       half([1], made=[3], end="three_outs", source="M", inning=1)])
+        contrast, omissions = compare(trace(d))
+        self.assertEqual(sorted(set(contrast.inning)), [0])
+        self.assertEqual(len(contrast), 12)
+        self.assertFalse(contrast.drop(columns="source").isna().any().any())
+        np.testing.assert_allclose(contrast.residual, 0, atol=1e-12)
+        # The extra half is kept and flagged as having no reference stratum.
+        self.assertEqual(omissions[["source", "inning", "status", "referenced"]].values.tolist(),
+                         [["M", 1, "extra", False]])
+        # Downstream sums cannot report the undefined stratum as a zero difference.
+        by_inning = contrast.groupby("inning").delta.sum()
+        self.assertNotIn(1, by_inning.index)
+        self.assertEqual(by_inning.loc[0], 0)
+        with self.assertRaises(KeyError):
+            contrast.set_index(["source", "inning", "depth"]).loc[("M", 1, 12)]
+
+    def test_extra_half_in_a_referenced_stratum(self):
+        # An extra half inside a stratum the reference plays is still compared.
+        d = pd.concat([half([1], made=[3], end="three_outs"),
+                       half([1], made=[3], end="three_outs", source="M"),
+                       half([1], made=[3], end="three_outs", source="M", turn=1)])
+        contrast, omissions = compare(trace(d))
+        self.assertEqual(omissions[["turn", "status", "referenced"]].values.tolist(),
+                         [[1, "extra", True]])
+        c = contrast.set_index("depth")
+        self.assertEqual(c.loc[12, "delta"], 100)
+        self.assertEqual(c.loc[12, "started"], 100)
         np.testing.assert_allclose(c.residual, 0, atol=1e-12)
 
 

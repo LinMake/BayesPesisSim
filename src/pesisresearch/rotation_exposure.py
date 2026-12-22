@@ -55,7 +55,9 @@ def _validate(rows):
         raise ValueError("observed rows use draw 0")
     d["end"] = d.end.where(d.end.notna(), "").astype(str)
     if "skip" in rows.columns:
-        skip = pd.to_numeric(rows["skip"], errors="coerce").to_numpy(dtype=float)
+        # Nullable (Int64/Float64/object) markers: pd.NA and None mean not observed.
+        skip = pd.to_numeric(pd.Series(rows["skip"].to_numpy(), dtype=object), errors="coerce")
+        skip = skip.astype("Float64").to_numpy(dtype=float, na_value=np.nan)
         given = ~np.isnan(skip)
         if rows["skip"].notna().to_numpy().sum() != given.sum():
             raise ValueError("skip must be numeric or missing")
@@ -345,7 +347,11 @@ def compare(trace, reference="observed", by=("inning",)):
     delta = value - reference = sum of the signed COMPONENTS: started (omissions),
     reset_up and reset_land (pair resets), minus earlier endings by cause, minus jumps
     landing below the depth. Returns (contrast, omissions); omissions lists halves of
-    matched fixtures missing from, or extra in, each source draw.
+    matched fixtures missing from, or extra in, each source draw, with ``referenced``
+    False for an extra half whose ``by`` stratum has no reference halves. Such strata
+    have no denominator and are excluded from contrast (no NaN or zero rows), so a
+    comparison is only reported where it is defined. Raises ValueError when no game_id
+    is shared by every (source, draw).
     """
     t = trace
     by = list(by)
@@ -355,22 +361,34 @@ def compare(trace, reference="observed", by=("inning",)):
     games = None
     for _, g in t.groupby(keys):
         games = set(g.game_id) if games is None else games & set(g.game_id)
+    if not games:
+        sizes = ", ".join(f"{s}/{d}: {sorted(set(g.game_id))[:5]}"
+                          for (s, d), g in t.groupby(keys))
+        raise ValueError(f"No matched fixtures: the game_id intersection across every "
+                         f"(source, draw) is empty ({sizes})")
     unmatched = t.game_id.nunique() - len(games)
     t = t[t.game_id.isin(games)]
     halves = t.drop_duplicates(keys + HALF)
     ref = halves[halves.source.eq(reference)].drop_duplicates(HALF)
     ref_set = set(map(tuple, ref[HALF].to_numpy()))
+    expected = ref.groupby(by).size()
+    strata = set(expected.index)
     miss = []
     for (source, draw), g in halves.groupby(keys):
-        have = set(map(tuple, g[HALF].to_numpy()))
-        for status, items in (("missing", ref_set - have), ("extra", have - ref_set)):
-            for h in sorted(items):
-                miss.append((source, draw, *h, status))
-    omissions = pd.DataFrame(miss, columns=keys + HALF + ["status"])
+        stratum = dict(zip(map(tuple, g[HALF].to_numpy()), g[by].itertuples(index=False)))
+        have = set(stratum)
+        for h in sorted(ref_set - have):
+            miss.append((source, draw, *h, "missing", True))
+        for h in sorted(have - ref_set):
+            v = tuple(stratum[h])
+            miss.append((source, draw, *h, "extra", (v[0] if len(v) == 1 else v) in strata))
+    omissions = pd.DataFrame(miss, columns=keys + HALF + ["status", "referenced"])
     f = _flows(t)
     c = _components(f, ["source"] + by).set_index(["source"] + by + ["depth"])
+    # Strata without reference halves have no denominator: drop them rather than emit
+    # NaN rows that downstream sums would treat as zero. Their halves stay in omissions.
+    c = c[c.reset_index().set_index(by).index.isin(expected.index)]
     draws = t.groupby("source").draw.nunique()
-    expected = ref.groupby(by).size()
     denom = (c.index.get_level_values("source").map(draws).to_numpy()
              * expected.reindex(c.reset_index().set_index(by).index).to_numpy())
     cols = ["entries"] + COMPONENTS
