@@ -44,3 +44,80 @@ Focused command with src on PYTHONPATH
 ```text
 python -m unittest discover -s tests -p test_scoring_uncertainty.py
 ```
+
+## Usage (implemented)
+
+Module `pesisresearch.scoring_uncertainty`. Field codes: batter=0, runner=1, pitcher=2, opp=3; keys are ordered by (code, entity_id).
+
+- `sample(effects, game_id, draw_ids, seed, enabled=False, scale=1.0) -> (ordered_keys, values)` with `values.shape == (len(draw_ids), len(ordered_keys))`. Row r belongs to `draw_ids[r]`.
+- `gather(ordered_keys, values, rows, fields=FIELDS, missing="zero") -> (n_draws, n_rows, n_fields)`. Missing IDs (NaN/None/0) and unknown IDs contribute zero; `missing="raise"` rejects unknown IDs.
+- `apply(baseline, gathered_deltas)` sums the last axis on the logit scale. Endpoints 0/1 and zero totals return the baseline exactly.
+- `summarize(probabilities, outcomes)` takes one conditional probability per posterior draw and a (draws, inner replications) binary matrix.
+- `normals(seed, game_id, draw_ids, codes, entity_ids, batch=None)` and `table(effects)` are the keyed normal generator and the validated effects table.
+
+Notes:
+- **Approximation:** each draw is `delta + scale*sd*z`, with an independent z per (seed, game_id, draw_id, field, entity_id). This is an independent diagonal Gaussian approximation around the MAP estimate, not posterior sampling. Pitcher/defense and runner/batter correlations are ignored, so summing independently drawn offensive and defensive terms is approximate.
+- **Why logits:** the fits are additive and their curvature is measured on logits. Logit draws keep probabilities in (0, 1) without clipping and compose by addition.
+- **Keyed streams:** SplitMix64 hash chain with a domain tag, mapped through the exact inverse normal CDF. There is no Python `hash`, global RNG, Generator, thread or order dependence. Results do not change when unrelated entities are added, draw IDs are shuffled, or draws or batches (`BATCH` cells) are split. The match seed sequence is never touched.
+- **Summaries:**
+  - `q05/q50/q95` are linear quantiles of the per-draw probabilities. They are simulation summaries, not intervals for single binary wins.
+  - `between_var` is `var(probabilities, ddof=1)`.
+  - `within_mc_var` is the mean of `var(row, ddof=1) / R`.
+  - With one draw, `between_var` is NaN and every quantile equals that single probability.
+  - With one inner replication, `within_mc_var` is NaN.
+  - When the probabilities are the row means, `between_var` still includes Monte Carlo noise of about `within_mc_var`.
+
+Runnable example (from the repository root, `PYTHONPATH=src python example.py`). It runs a paired MAP-versus-uncertainty experiment with fixed match seeds on a toy synthetic match:
+
+```python
+import numpy as np
+import pandas as pd
+from pesisresearch.scoring_uncertainty import sample, gather, apply, summarize
+
+# Synthetic upstream output (tasks 04-06 style): logit delta and diagonal Laplace sd.
+effects = pd.DataFrame(dict(field=["batter", "batter", "pitcher", "opp"],
+                            entity_id=[101, 7, 101, 3],
+                            delta=[0.3, -0.2, -0.1, 0.05], sd=[0.4, 0.1, 0.2, 0.0]))
+# One lineup: batter 101 appears twice; pitcher 101 is a different player. 404 is unknown.
+rows = pd.DataFrame(dict(batter=[101, 7, 101, 404], runner=[0, 0, 0, 0],
+                         pitcher=[101] * 4, opp=[3] * 4))
+baseline = np.array([0.30, 0.25, 0.35, 0.30])  # excludes the same player effects
+
+keys, values = sample(effects, game_id=77, draw_ids=[3, 0, 2, 1], seed=42, enabled=True)
+print(keys)
+print(np.round(values, 4))
+p = apply(baseline, gather(keys, values, rows))  # (draws, rows)
+print(np.round(p, 4))
+
+def match(p_score, match_seed, reps=500):
+    """Toy match. The match seed is fixed per draw and identical in both arms."""
+    u = np.random.default_rng(match_seed).random((reps, 2, 8))
+    return ((u[:, 0] < p_score).sum(1) > (u[:, 1] < 0.3).sum(1)).astype(int)
+
+draws = range(50)
+seeds = [1000 + d for d in draws]
+for name, enabled in (("MAP", False), ("uncertainty", True)):
+    keys, values = sample(effects, 77, draws, seed=42, enabled=enabled)
+    p = apply(baseline[0], gather(keys, values, rows.iloc[[0]]))[:, 0]
+    wins = np.array([match(pi, s) for pi, s in zip(p, seeds)])
+    s = summarize(wins.mean(1), wins)
+    print(name, {k: round(v, 4) if isinstance(v, float) else v for k, v in s.items()})
+```
+
+Output (Python 3.10.20, NumPy 1.24.4, pandas 1.5.3, SciPy 1.10.1):
+
+```text
+(('batter', 7), ('batter', 101), ('pitcher', 101), ('opp', 3))
+[[-0.2532  0.4982  0.0599  0.05  ]
+ [-0.1885 -0.247  -0.2787  0.05  ]
+ [-0.3994  0.2057 -0.5072  0.05  ]
+ [-0.279   0.5044  0.0206  0.05  ]]
+[[0.4405 0.2241 0.4973 0.3236]
+ [0.2103 0.1801 0.2507 0.2543]
+ [0.25   0.124  0.2951 0.2134]
+ [0.4323 0.213  0.489  0.315 ]]
+MAP {'n_draws': 50, 'n_inner': 500, 'mean': 0.4904, 'q05': 0.4549, 'q50': 0.492, 'q95': 0.5213, 'between_var': 0.0004, 'within_mc_var': 0.0005, 'label': 'simulation summary across posterior draws; not an interval for single wins'}
+uncertainty {'n_draws': 50, 'n_inner': 500, 'mean': 0.5071, 'q05': 0.2375, 'q50': 0.537, 'q95': 0.7431, 'between_var': 0.0266, 'within_mc_var': 0.0004, 'label': 'simulation summary across posterior draws; not an interval for single wins'}
+```
+
+Rows 1 and 3 share batter 101's value in each draw, and the unknown batter 404 contributes zero. The MAP arm's `between_var` (.0004) is pure match Monte Carlo noise, comparable to `within_mc_var`. These are toy synthetic numbers, not evidence about the model.
