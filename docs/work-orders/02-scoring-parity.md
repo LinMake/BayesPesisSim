@@ -74,7 +74,17 @@ history = pd.DataFrame(dict(
 model = fit(history, cutoff_year=2025)
 print(np.round(model.beta, 4))                        # [0.9653 0. 0. 0.]
 print(model.support[["band", "n_odd", "n_even", "beta", "status", "converged", "sd"]])
-print(model.counts)  # {'rows': 20, 'trained': 20, 'excluded_future': 0, 'fitted_bands': 1}
+print(model.counts)
+# {'rows': 20, 'trained': 20, 'excluded_future': 0, 'excluded_origin': 0, 'excluded_state': 0,
+#  'excluded_period': 0, 'excluded_inning': 0, 'fitted_bands': 1}
+
+# Out-of-population rows (other origins, mask != 4, period >= 2, inning >= 4) are excluded
+# and counted; a band with only attempts (or only non-attempts) stays neutral.
+extra = history.assign(game_id=2, origin=1, mask=1, attempt_y=1 - history.attempt_y)
+mixed = fit(pd.concat([history, extra], ignore_index=True), cutoff_year=2025)
+print(np.array_equal(mixed.beta, model.beta), mixed.counts["excluded_origin"])  # True 20
+one = fit(history.assign(attempt_y=1), cutoff_year=2025)
+print(one.beta[0], one.support.status[0])             # 0.0 one_outcome
 
 # 3. Unlabeled inference on simulated prior runs with injected attempt forecasts.
 query = pd.DataFrame(dict(prior=[1, 2, 3, 1], left=[1, 1, 5, 1]))
@@ -84,4 +94,4 @@ print(np.round(predict(model, query, baseline, enabled=True), 4))
 # [0.5193 0.2915 0.4 1.]  odd up, even down, unsupported band 4+ and endpoint 1 unchanged
 ```
 
-Notes: rows with `year >= cutoff_year` are dropped before any validation or counting. Bands without both parities return `beta = 0` with status `one_parity` or `empty`, and `predict` then returns the baseline bit for bit. Missing `prior` or `left` in a query backs off to the baseline. Invalid values (negative prior, left outside 1–12, non-binary labels, baseline outside the open interval in training, duplicate D) raise `ValueError`.
+Notes: `cutoff_year` must be an integer (`2025` or `2025.0`); fractional, non-finite, bool or string cutoffs raise `ValueError` instead of being truncated. Rows with `year >= cutoff_year` are dropped before any validation or counting. Past rows are then validated and restricted to the assigned population: lone runner on third (`origin == 3`; `mask == 4` where an optional `mask` or `s` column is supplied, missing values meaning unknown) in regulation (`period` 0–1, `inning` 0–3). Other origins (1–2), other masks, extra periods and extra innings are excluded explicitly, never fitted, and counted in `counts` as `excluded_origin`, `excluded_state`, `excluded_period`, `excluded_inning` (first failing reason, in that order); `trained` counts the fitted rows. Contradictory supplied states raise `ValueError`: `s != 8*outs + mask`, a mask without a runner on the origin base, `origin` outside 1–3, `mask` outside 0–7, `outs` outside 0–2, `s` outside 0–23. Bands without both parities return `beta = 0` with status `one_parity` or `empty`. Because there is no intercept, a band whose past rows are all attempts or all non-attempts is not identified and returns `beta = 0` with status `one_outcome`, even when both parities are present; a later-season row cannot change that. In each of these cases `predict` returns the baseline bit for bit. `predict` does not check the query population; the caller applies it only to third-alone regulation decisions. Missing `prior` or `left` in a query backs off to the baseline. Invalid values (negative prior, left outside 1–12, non-binary labels, baseline outside the open interval in training, duplicate D) raise `ValueError`.

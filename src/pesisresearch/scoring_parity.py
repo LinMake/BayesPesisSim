@@ -15,6 +15,8 @@ Contract (new adapter, see docs/work-orders/02-scoring-parity.md):
 * ``prior`` counts runs in the half strictly before the appearance.
 * ``left`` counts eligible batters including the current one, 1-12.
 * ``x = +0.5`` for odd prior, ``-0.5`` for even prior.
+* Training population: lone runner on third (origin 3, mask 4) in regulation
+  (period 0-1, inning 0-3). Other rows are excluded explicitly and counted.
 
 All functions are deterministic, do no import-time work and never mutate or
 reorder their inputs.
@@ -33,6 +35,8 @@ BANDS = ("1", "2", "3", "4+")
 PRIOR_SD = 0.5
 TOLERANCE = 1e-10
 MAX_ITER = 50
+REGULATION_PERIODS = (0, 1)
+REGULATION_INNINGS = (0, 1, 2, 3)
 
 
 @dataclass(frozen=True)
@@ -40,11 +44,12 @@ class ParityModel:
     """Fitted parity offsets.
 
     beta: log-odds contrast per band of ``left`` (1, 2, 3, 4+). Zero where a
-        band lacks either parity.
-    support: one row per band with parity counts, attempts, beta, status,
+        band is empty, lacks either parity, or has only one outcome.
+    support: one row per band with parity counts, attempts, beta, status
+        (``fitted``, ``empty``, ``one_parity`` or ``one_outcome``),
         convergence, iterations, curvature (negative log-posterior Hessian)
         and posterior standard deviation.
-    counts: sample and exclusion counts.
+    counts: sample and exclusion counts (see ``fit``).
     """
     cutoff_year: int
     beta: np.ndarray
@@ -88,6 +93,55 @@ def _keys(frame, columns):
     return np.column_stack([
         _integers(frame[c], c, low=1 if c in ("appearance", "origin") else 0)[0]
         for c in columns])
+
+
+def _cutoff(cutoff_year):
+    """Return an integer cutoff. Reject bools, fractions and non-finite values."""
+    if isinstance(cutoff_year, (bool, np.bool_)):
+        raise ValueError("cutoff_year must be an integer year")
+    if isinstance(cutoff_year, (int, np.integer)):
+        return int(cutoff_year)
+    if isinstance(cutoff_year, (float, np.floating)) and np.isfinite(cutoff_year) \
+            and float(cutoff_year).is_integer():
+        return int(cutoff_year)
+    raise ValueError(f"cutoff_year must be an integer year, got {cutoff_year!r}")
+
+
+def _population(train):
+    """Classify past rows against the lone-runner-on-third regulation population.
+
+    Returns (keep, reasons) where ``reasons`` maps each exclusion reason to a
+    boolean mask; every excluded row is assigned to its first failing reason
+    in the order origin, state, period, inning. Raises ValueError on
+    malformed or contradictory supplied state columns.
+    """
+    n = len(train)
+    origin = _integers(train["origin"], "origin", low=1, high=3)[0]
+    period = _integers(train["period"], "period", low=0)[0]
+    inning = _integers(train["inning"], "inning", low=0)[0]
+
+    def known(column, high):
+        if column not in train.columns:
+            return np.zeros(n, np.int64), np.ones(n, bool)
+        return _integers(train[column], column, low=0, high=high, allow_missing=True)
+
+    mask, no_mask = known("mask", 7)
+    outs, no_outs = known("outs", 2)
+    s, no_s = known("s", 23)
+    if ((s % 8 != mask) & ~no_s & ~no_mask).any():
+        raise ValueError("supplied s contradicts mask (s = 8*outs + mask)")
+    if ((s // 8 != outs) & ~no_s & ~no_outs).any():
+        raise ValueError("supplied s contradicts outs (s = 8*outs + mask)")
+    mask = np.where(no_mask, s % 8, mask)
+    no_mask = no_mask & no_s
+    if (((mask >> (origin - 1)) & 1 == 0) & ~no_mask).any():
+        raise ValueError("supplied mask has no runner on the origin base")
+    bad_origin = origin != 3
+    bad_state = ~bad_origin & ~no_mask & (mask != 4)
+    bad_period = ~bad_origin & ~bad_state & ~np.isin(period, REGULATION_PERIODS)
+    bad_inning = ~bad_origin & ~bad_state & ~bad_period & ~np.isin(inning, REGULATION_INNINGS)
+    keep = ~(bad_origin | bad_state | bad_period | bad_inning)
+    return keep, dict(origin=bad_origin, state=bad_state, period=bad_period, inning=bad_inning)
 
 
 def _duplicated(keys):
@@ -179,25 +233,41 @@ def fit(history, cutoff_year):
     """Fit one odd/even log-odds contrast per band of eligible batters.
 
     ``history`` columns: D (game_id, period, inning, turn, appearance,
-    origin), year, prior, left, attempt_y and baseline_p. ``baseline_p`` is
-    the supplied chronological parent attempt forecast; it is used as a
-    fixed offset logit(baseline_p) and is never refitted here. ``attempt_y``
-    must be the actual binary decision (exclude unresolved rows upstream).
+    origin), year, prior, left, attempt_y and baseline_p. Optional state
+    columns ``mask`` (0-7, bit 1 << (base - 1)), ``outs`` (0-2) and ``s``
+    (8*outs + mask) are checked for consistency where supplied; missing
+    values mean unknown for that row.
+    ``baseline_p`` is the supplied chronological parent attempt forecast; it
+    is used as a fixed offset logit(baseline_p) and is never refitted here.
+    ``attempt_y`` must be the actual binary decision (exclude unresolved rows
+    upstream). ``cutoff_year`` must be an integer (2025 or 2025.0); fractional
+    values raise ValueError instead of being truncated.
 
     Rows with year >= cutoff_year are dropped before any validation of their
     values or any counting, so future rows cannot change the estimate.
+    Past rows are then validated (duplicate D, origin 1-3, contradictory
+    state columns raise ValueError) and restricted to the assigned
+    population: origin 3, mask 4 when a mask or s is supplied, period 0-1
+    and inning 0-3. Out-of-population rows are excluded, never fitted, and
+    counted in ``counts`` under ``excluded_origin``, ``excluded_state``,
+    ``excluded_period`` and ``excluded_inning`` (first failing reason).
+
     For each band, maximize the Bernoulli log likelihood of
     logit(p) = logit(baseline_p) + x * beta, x = +0.5 odd / -0.5 even, plus a
-    Normal(0, 0.5^2) log prior on beta. Bands missing either parity fall back
-    to beta = 0. Returns a ParityModel.
+    Normal(0, 0.5^2) log prior on beta. A band falls back to beta = 0 when it
+    is empty, lacks either parity (``one_parity``) or has only attempts or
+    only non-attempts (``one_outcome``): without an intercept the contrast
+    is not identified there. Returns a ParityModel.
     """
     _require(history, FIT_COLUMNS)
-    cutoff_year = int(cutoff_year)
+    cutoff_year = _cutoff(cutoff_year)
     year = _integers(history["year"], "year")[0]
-    train = history[year < cutoff_year]
-    keys = _keys(train, D)
-    if len(train) and _duplicated(keys).any():
+    past = history[year < cutoff_year]
+    keys = _keys(past, D)
+    if len(past) and _duplicated(keys).any():
         raise ValueError("duplicate training keys D")
+    keep, reasons = _population(past)
+    train = past[keep]
     prior = _integers(train["prior"], "prior", low=0)[0]
     left = _integers(train["left"], "left", low=1, high=12)[0]
     y = _integers(train["attempt_y"], "attempt_y", low=0, high=1)[0]
@@ -217,18 +287,21 @@ def fit(history, cutoff_year):
         row = dict(band=name, n=int(m.sum()), n_odd=int(odd.sum()), n_even=int(even.sum()),
                    attempts_odd=int(y[odd].sum()), attempts_even=int(y[even].sum()),
                    expected_odd=float(p[odd].sum()), expected_even=float(p[even].sum()))
-        if row["n_odd"] and row["n_even"]:
+        attempts = row["attempts_odd"] + row["attempts_even"]
+        if row["n_odd"] and row["n_even"] and 0 < attempts < row["n"]:
             beta[j], converged, iterations, curvature = _penalized(x[m], y[m], offset[m])
             status = "fitted"
         else:
             converged, iterations, curvature = True, 0, 1.0 / PRIOR_SD**2
-            status = "empty" if not row["n"] else "one_parity"
+            status = ("empty" if not row["n"] else
+                      "one_parity" if not (row["n_odd"] and row["n_even"]) else "one_outcome")
         row.update(beta=float(beta[j]), status=status, converged=bool(converged),
                    iterations=int(iterations), curvature=curvature,
                    sd=float(curvature ** -0.5))
         rows.append(row)
     counts = dict(rows=len(history), trained=len(train),
-                  excluded_future=int(len(history) - len(train)),
+                  excluded_future=int(len(history) - len(past)),
+                  **{f"excluded_{k}": int(v.sum()) for k, v in reasons.items()},
                   fitted_bands=int(sum(r["status"] == "fitted" for r in rows)))
     beta.setflags(write=False)
     return ParityModel(cutoff_year, beta, pd.DataFrame(rows), counts)

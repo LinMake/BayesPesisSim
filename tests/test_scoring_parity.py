@@ -121,7 +121,9 @@ class FitTests(unittest.TestCase):
         m2 = fit(both, 2025)
         np.testing.assert_array_equal(m.beta, m2.beta)
         pd.testing.assert_frame_equal(m.support, m2.support)
-        self.assertEqual(m2.counts, dict(rows=80, trained=20, excluded_future=60, fitted_bands=1))
+        self.assertEqual(m2.counts, dict(rows=80, trained=20, excluded_future=60,
+                                         excluded_origin=0, excluded_state=0,
+                                         excluded_period=0, excluded_inning=0, fitted_bands=1))
 
     def test_inputs_not_mutated_and_order_irrelevant(self):
         h = history([1]*7 + [0]*3, [0]*8 + [1]*2)
@@ -156,6 +158,97 @@ class FitTests(unittest.TestCase):
         np.testing.assert_array_equal(m.beta, 0)
         self.assertEqual(list(m.support.status), ["empty"]*4)
         self.assertEqual(m.counts["trained"], 0)
+
+
+class PopulationTests(unittest.TestCase):
+    """Review of eb420ea9: only lone-runner-on-third regulation rows are fitted."""
+
+    def two(self, **columns):
+        h = pd.DataFrame(dict(game_id=1, period=0, inning=0, turn=0, appearance=[1, 2],
+                              origin=3, year=2024, prior=[1, 0], left=2,
+                              attempt_y=[1, 0], baseline_p=.5))
+        return h.assign(**columns)
+
+    def test_reported_case_fits_inside_population(self):
+        m = fit(self.two(), 2025)
+        self.assertAlmostEqual(m.beta[1], .121213, places=5)
+        self.assertEqual(fit(self.two(mask=4, outs=[0, 1], s=[4, 12]), 2025).beta[1], m.beta[1])
+        # Missing state values are unknown, not out of population.
+        self.assertEqual(fit(self.two(mask=[4, np.nan], s=[np.nan, 12]), 2025).beta[1], m.beta[1])
+
+    def test_out_of_population_rows_are_excluded(self):
+        for columns, reason in [(dict(origin=1, mask=1), "origin"), (dict(origin=1), "origin"),
+                                (dict(origin=2, s=[2, 10]), "origin"),
+                                (dict(mask=5), "state"), (dict(s=[13, 21]), "state"),
+                                (dict(period=2), "period"), (dict(inning=4), "inning")]:
+            m = fit(self.two(**columns), 2025)
+            np.testing.assert_array_equal(m.beta, 0, err_msg=str(columns))
+            self.assertEqual(m.counts["trained"], 0)
+            self.assertEqual(m.counts[f"excluded_{reason}"], 2, msg=str(columns))
+            self.assertEqual(list(m.support.status), ["empty"]*4)
+
+    def test_mixed_population_matches_population_only_fit(self):
+        inside = history([1]*6 + [0]*4, [0]*7 + [1]*3)
+        outside = pd.concat([history([0]*10, [1]*10, game=2).assign(origin=1),
+                             history([0]*10, [1]*10, game=3).assign(period=2),
+                             history([0]*10, [1]*10, game=4).assign(inning=5)],
+                            ignore_index=True)
+        m = fit(pd.concat([outside, inside], ignore_index=True), 2025)
+        np.testing.assert_array_equal(m.beta, fit(inside, 2025).beta)
+        self.assertEqual((m.counts["trained"], m.counts["excluded_origin"],
+                          m.counts["excluded_period"], m.counts["excluded_inning"]),
+                         (20, 20, 20, 20))
+
+    def test_contradictory_or_malformed_states_rejected(self):
+        for columns in [dict(mask=1), dict(mask=8), dict(mask=-1), dict(outs=3),
+                        dict(s=24), dict(mask=4, s=[5, 5]), dict(outs=1, s=[4, 4]),
+                        dict(origin=0), dict(origin=4), dict(period=-1), dict(mask=[4., .5]),
+                        dict(origin=[3., np.nan])]:
+            with self.assertRaises(ValueError, msg=str(columns)):
+                fit(self.two(**columns), 2025)
+
+    def test_population_checked_after_time_split(self):
+        h = self.two()
+        future = self.two(year=2025, origin=9, mask=1, period=-1, appearance=[3, 4])
+        m = fit(pd.concat([h, future], ignore_index=True), 2025)
+        self.assertEqual(m.beta[1], fit(h, 2025).beta[1])
+        self.assertEqual(m.counts["excluded_future"], 2)
+
+    def test_fractional_cutoff_rejected(self):
+        h = self.two()
+        for cutoff in [2024.5, 2025.0001, np.nan, np.inf, "2025", True, None]:
+            with self.assertRaises(ValueError, msg=repr(cutoff)):
+                fit(h, cutoff)
+        self.assertEqual(fit(h, 2025.0).beta[1], fit(h, np.int64(2025)).beta[1])
+        self.assertEqual(fit(h, 2025.0).cutoff_year, 2025)
+
+
+class OneOutcomeTests(unittest.TestCase):
+    def test_all_attempts_with_imbalanced_parity_is_neutral(self):
+        h = history([1]*9, [1]*3, left=3)
+        m = fit(h, 2026)
+        np.testing.assert_array_equal(m.beta, 0)
+        s = m.support.set_index("band").loc["3"]
+        self.assertEqual((s.status, s.n_odd, s.n_even, s.attempts_odd, s.attempts_even),
+                         ("one_outcome", 9, 3, 9, 3))
+        self.assertEqual(m.counts["fitted_bands"], 0)
+        # A non-attempt added only after the cutoff cannot make the band identifiable.
+        late = history([], [0], left=3, year=2026, start=13)
+        m2 = fit(pd.concat([h, late], ignore_index=True), 2026)
+        np.testing.assert_array_equal(m2.beta, 0)
+        pd.testing.assert_frame_equal(m.support, m2.support)
+        self.assertEqual(m2.counts["excluded_future"], 1)
+        q = pd.DataFrame(dict(prior=[1, 2], left=[3, 3]))
+        base = np.array([.123456789, .87654321])
+        np.testing.assert_array_equal(predict(m2, q, base, enabled=True), base)
+        # Once the same non-attempt is in the past the band is fitted.
+        self.assertEqual(fit(pd.concat([h, late], ignore_index=True), 2027)
+                         .support.set_index("band").loc["3", "status"], "fitted")
+
+    def test_no_attempts_is_neutral(self):
+        m = fit(history([0]*2, [0]*8, left=1), 2025)
+        np.testing.assert_array_equal(m.beta, 0)
+        self.assertEqual(m.support.set_index("band").loc["1", "status"], "one_outcome")
 
 
 class PredictTests(unittest.TestCase):
