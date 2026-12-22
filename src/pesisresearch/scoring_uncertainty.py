@@ -35,10 +35,24 @@ gets separate, independent values.
 
 Field codes: batter=0, runner=1, pitcher=2, opp=3. Keys are ordered by (code, entity_id).
 
-Missing policy. A missing ID (NaN, None, pd.NA or 0) or an ID absent from the effects table
-contributes zero, the exposure-weighted training average of the MAP fit. `gather(...,
-missing="raise")` turns unknown non-missing IDs into an error instead.
+Identifiers. Entity IDs are parsed exactly, value by value, never through a float array, so
+adjacent large IDs (2**53 and 2**53 + 1) stay distinct. Accepted: Python/NumPy integers
+(including pandas nullable Int64/UInt64 values), decimal digit strings such as "101", and
+integral floats below 2**53 (an integer column upcast by NaN). Rejected with ValueError:
+booleans, fractions, non-finite floats, integral floats at or above 2**53 (they may already have
+aliased a neighbouring ID), malformed strings, other objects, negative values and values at or
+above 2**63. `table` and `gather` share this parser; `table` additionally rejects missing values
+and 0.
+
+Missing policy. A true missing ID (None, NaN, pd.NA, pd.NaT) or the sentinel 0 is "no
+player" and always contributes zero under either policy. A valid ID absent from the effects
+table contributes zero, the exposure-weighted training average of the MAP fit, under
+`missing="zero"`; `gather(..., missing="raise")` turns it into an error instead. Invalid IDs
+raise under either policy.
 """
+import numbers
+import re
+
 import numpy as np
 import pandas as pd
 from scipy.special import expit, logit, ndtri
@@ -56,6 +70,9 @@ _M2 = np.uint64(0x94D049BB133111EB)
 # Domain tag ("scoreunc") separating these streams from conditional.identity_key.
 _TAG = np.uint64(0x73636F7265756E63)
 _LIMIT = 1 << 63
+# Floats at or above 2**53 cannot distinguish adjacent integers.
+_EXACT_FLOAT = 1 << 53
+_DIGITS = re.compile(r"[0-9]+")
 
 
 def _splitmix(z):
@@ -76,6 +93,44 @@ def _integer(value, name, positive=False):
     if not (1 if positive else 0) <= value < _LIMIT:
         raise ValueError(f"{name} out of range: {value}")
     return value
+
+
+def _is_missing(value):
+    if value is None or value is pd.NA or value is pd.NaT:
+        return True
+    return isinstance(value, (float, np.floating)) and np.isnan(value)
+
+
+def _entity_id(value, where):
+    """Exact int from one ID value, or None if missing. 0 is returned as 0 (the sentinel)."""
+    if _is_missing(value):
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{where}: boolean is not an ID: {value!r}")
+    if isinstance(value, numbers.Integral):
+        parsed = int(value)
+    elif isinstance(value, (float, np.floating)):
+        if not np.isfinite(value) or value % 1 != 0:
+            raise ValueError(f"{where}: ID must be an integer, got {value!r}")
+        if abs(value) >= _EXACT_FLOAT:
+            raise ValueError(f"{where}: float ID {value!r} is too large to be exact; "
+                             "use an integer column")
+        parsed = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not _DIGITS.fullmatch(text):
+            raise ValueError(f"{where}: malformed ID string {value!r}")
+        parsed = int(text)
+    else:
+        raise ValueError(f"{where}: unsupported ID {value!r}")
+    if not 0 <= parsed < _LIMIT:
+        raise ValueError(f"{where}: ID out of range: {parsed}")
+    return parsed
+
+
+def _entity_ids(column, name):
+    """Parse a Series of IDs element-wise (no float round-trip). Missing -> None."""
+    return [_entity_id(v, f"{name}[{i}]") for i, v in enumerate(column.tolist())]
 
 
 def _draw_ids(draw_ids):
@@ -106,7 +161,8 @@ def table(effects):
     """Validated copy of an effects frame, sorted by (field code, entity_id).
 
     Requires columns field, entity_id, delta, sd. Raises ValueError on unknown fields,
-    non-positive or non-integer IDs, duplicate keys, nonfinite delta or negative/nonfinite sd.
+    missing, zero or invalid IDs (see module docstring), duplicate keys, nonfinite delta or
+    negative/nonfinite sd.
     """
     missing = [c for c in COLUMNS if c not in effects.columns]
     if missing:
@@ -114,10 +170,10 @@ def table(effects):
     frame = effects[COLUMNS].copy()
     if not frame.field.isin(FIELDS).all():
         raise ValueError(f"Unknown fields: {sorted(set(frame.field) - set(FIELDS))}")
-    ids = pd.to_numeric(frame.entity_id, errors="coerce")
-    if ids.isna().any() or (ids % 1 != 0).any() or (ids <= 0).any() or (ids >= _LIMIT).any():
-        raise ValueError("entity_id must be positive integers")
-    frame["entity_id"] = ids.astype(np.int64)
+    ids = _entity_ids(frame.entity_id, "entity_id")
+    if any(v is None or v == 0 for v in ids):
+        raise ValueError("entity_id must be positive integers, not missing or 0")
+    frame["entity_id"] = np.array(ids, dtype=np.int64)
     for column in ("delta", "sd"):
         frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
     if not np.isfinite(frame.delta.to_numpy()).all():
@@ -191,27 +247,42 @@ def gather(ordered_keys, values, rows, fields=FIELDS, missing="zero"):
     """Gather sampled increments onto appearance rows.
 
     rows is a frame with one ID column per field. Returns an array of shape
-    (n_draws, len(rows), len(fields)). Missing IDs (NaN/None/pd.NA/0) always give 0. Unknown
-    IDs give 0 under missing="zero" and raise ValueError under missing="raise".
+    (n_draws, len(rows), len(fields)). IDs are parsed exactly (see module docstring) before
+    lookup; invalid IDs (fractions, booleans, malformed strings, out of range) raise ValueError
+    under either policy. Missing IDs (None/NaN/pd.NA) and the sentinel 0 always give 0. Valid
+    unknown IDs give 0 under missing="zero" and raise ValueError under missing="raise".
+    ordered_keys must be unique (field, positive ID) pairs, as returned by sample.
     """
     if missing not in ("zero", "raise"):
         raise ValueError("missing must be 'zero' or 'raise'")
     values = np.asarray(values, dtype=np.float64)
     if values.ndim != 2 or values.shape[1] != len(ordered_keys):
         raise ValueError("values must have shape (n_draws, len(ordered_keys))")
-    lookup = {key: i for i, key in enumerate(ordered_keys)}
-    out = np.zeros((values.shape[0], len(rows), len(fields)))
-    for f, field in enumerate(fields):
+    lookup = {}
+    for i, (field, entity) in enumerate(ordered_keys):
+        if field not in CODES:
+            raise ValueError(f"Unknown field in ordered_keys: {field!r}")
+        entity = _entity_id(entity, f"ordered_keys[{i}]")
+        if entity is None or entity == 0:
+            raise ValueError(f"ordered_keys[{i}]: entity_id must be a positive integer")
+        if (field, entity) in lookup:
+            raise ValueError(f"Duplicate key in ordered_keys: {(field, entity)}")
+        lookup[(field, entity)] = i
+    for field in fields:
         if field not in CODES:
             raise ValueError(f"Unknown field {field!r}")
-        ids = pd.to_numeric(rows[field], errors="coerce").to_numpy(float)
+        if field not in rows.columns:
+            raise ValueError(f"rows has no {field!r} column")
+    parsed = [_entity_ids(rows[field], field) for field in fields]  # validate before lookup
+    out = np.zeros((values.shape[0], len(rows), len(fields)))
+    for f, (field, ids) in enumerate(zip(fields, parsed)):
         for r, v in enumerate(ids):
-            if np.isnan(v) or v == 0:
+            if v is None or v == 0:
                 continue
-            ix = lookup.get((field, int(v)))
+            ix = lookup.get((field, v))
             if ix is None:
                 if missing == "raise":
-                    raise ValueError(f"Unknown {field} {int(v)}")
+                    raise ValueError(f"Unknown {field} {v} at row {r}")
                 continue
             out[:, r, f] = values[:, ix]
     return out

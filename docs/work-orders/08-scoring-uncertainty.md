@@ -50,12 +50,17 @@ python -m unittest discover -s tests -p test_scoring_uncertainty.py
 Module `pesisresearch.scoring_uncertainty`. Field codes: batter=0, runner=1, pitcher=2, opp=3; keys are ordered by (code, entity_id).
 
 - `sample(effects, game_id, draw_ids, seed, enabled=False, scale=1.0) -> (ordered_keys, values)` with `values.shape == (len(draw_ids), len(ordered_keys))`. Row r belongs to `draw_ids[r]`.
-- `gather(ordered_keys, values, rows, fields=FIELDS, missing="zero") -> (n_draws, n_rows, n_fields)`. Missing IDs (NaN/None/0) and unknown IDs contribute zero; `missing="raise"` rejects unknown IDs.
+- `gather(ordered_keys, values, rows, fields=FIELDS, missing="zero") -> (n_draws, n_rows, n_fields)`. Missing IDs (None/NaN/pd.NA) and the sentinel 0 always contribute zero. Valid unknown IDs contribute zero, and `missing="raise"` rejects them. Invalid IDs raise under either policy.
 - `apply(baseline, gathered_deltas)` sums the last axis on the logit scale. Endpoints 0/1 and zero totals return the baseline exactly.
 - `summarize(probabilities, outcomes)` takes one conditional probability per posterior draw and a (draws, inner replications) binary matrix.
 - `normals(seed, game_id, draw_ids, codes, entity_ids, batch=None)` and `table(effects)` are the keyed normal generator and the validated effects table.
 
 Notes:
+- **Identifiers (round 2):** `table` and `gather` parse IDs value by value, never through a float array, so adjacent large IDs such as 2**53 and 2**53 + 1 stay distinct.
+  - Accepted: integers (NumPy, Python, pandas nullable `Int64`/`UInt64`), decimal digit strings (`"101"`), and integral floats below 2**53.
+  - Rejected with `ValueError`: booleans, fractions (`1.9` is no longer truncated to 1), non-finite floats, floats at or above 2**53, malformed strings (`"abc"`, `"1.5"`, `""`, `"-7"`), other objects, negatives and values at or above 2**63.
+  - `table` also rejects missing values and 0. `gather` validates every requested column before any lookup, and also validates `ordered_keys` (known field, positive ID, no duplicates).
+  - The random stream is unchanged.
 - **Approximation:** each draw is `delta + scale*sd*z`, with an independent z per (seed, game_id, draw_id, field, entity_id). This is an independent diagonal Gaussian approximation around the MAP estimate, not posterior sampling. Pitcher/defense and runner/batter correlations are ignored, so summing independently drawn offensive and defensive terms is approximate.
 - **Why logits:** the fits are additive and their curvature is measured on logits. Logit draws keep probabilities in (0, 1) without clipping and compose by addition.
 - **Keyed streams:** SplitMix64 hash chain with a domain tag, mapped through the exact inverse normal CDF. There is no Python `hash`, global RNG, Generator, thread or order dependence. Results do not change when unrelated entities are added, draw IDs are shuffled, or draws or batches (`BATCH` cells) are split. The match seed sequence is never touched.

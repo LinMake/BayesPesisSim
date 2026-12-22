@@ -200,6 +200,108 @@ class SummaryTests(unittest.TestCase):
                 summarize(p, y)
 
 
+BIG = 2 ** 53
+
+
+class IdentifierTests(unittest.TestCase):
+    """Regression tests for review of 279ec1c8: IDs are parsed exactly, never via float."""
+
+    def big_effects(self):
+        return pd.DataFrame(dict(field=["batter", "batter", "batter"],
+                                 entity_id=[BIG, BIG + 1, 2 ** 63 - 1],
+                                 delta=[0.1, -0.7, 0.25], sd=[0.0, 0.0, 0.0]))
+
+    def test_adjacent_large_ids_keep_their_own_deltas(self):
+        keys, values = sample(self.big_effects(), 1, [0], 1)
+        self.assertEqual(keys, (("batter", BIG), ("batter", BIG + 1), ("batter", 2 ** 63 - 1)))
+        self.assertTrue(all(type(k[1]) is int for k in keys))
+        ids = [BIG + 1, BIG, 2 ** 63 - 1]
+        for column in (pd.Series(ids, dtype=np.int64), pd.Series(ids, dtype=np.uint64),
+                       pd.Series(ids, dtype=object), pd.Series(ids, dtype="Int64"),
+                       pd.Series([str(i) for i in ids], dtype=object)):
+            for missing in ("zero", "raise"):
+                g = gather(keys, values, pd.DataFrame(dict(batter=column)), ["batter"], missing)
+                np.testing.assert_array_equal(g[0, :, 0], [-0.7, 0.1, 0.25])
+        # Object-dtype effect IDs are exact too.
+        e = self.big_effects().assign(entity_id=pd.Series([BIG, BIG + 1, 2 ** 63 - 1],
+                                                          dtype=object))
+        self.assertEqual(sample(e, 1, [0], 1)[0], keys)
+        # Keyed normals see the exact IDs, so adjacent large IDs get different draws.
+        _, drawn = sample(self.big_effects().assign(sd=1.0), 1, range(5), 1, enabled=True)
+        self.assertTrue((drawn[:, 0] != drawn[:, 1]).all())
+
+    def test_fractional_query_is_rejected_not_truncated(self):
+        keys, values = sample(pd.DataFrame(dict(field=["batter"], entity_id=[1],
+                                                delta=[0.4], sd=[0.0])), 1, [0], 1)
+        for missing in ("zero", "raise"):
+            with self.assertRaises(ValueError):
+                gather(keys, values, pd.DataFrame(dict(batter=[1.9])), ["batter"], missing)
+        # An exact integral float (e.g. an int column upcast by NaN) is still accepted.
+        g = gather(keys, values, pd.DataFrame(dict(batter=[1.0, np.nan])), ["batter"])
+        np.testing.assert_array_equal(g[0, :, 0], [0.4, 0.0])
+
+    def test_true_missing_and_zero_sentinel(self):
+        keys, values = sample(effects(), 1, [0], 1)
+        columns = (pd.Series([101, pd.NA, 0, 7], dtype="Int64"),
+                   pd.Series([101, None, 0, 7], dtype=object),
+                   pd.Series([101, np.nan, 0, 7], dtype=object),
+                   pd.Series([101.0, np.nan, 0.0, 7.0]),
+                   pd.Series([101, pd.NA, np.int64(0), "7"], dtype=object))
+        for column in columns:
+            for missing in ("zero", "raise"):  # missing IDs never raise
+                g = gather(keys, values, pd.DataFrame(dict(batter=column)), ["batter"], missing)
+                np.testing.assert_array_equal(g[0, :, 0], [0.4, 0.0, 0.0, -0.2])
+
+    def test_invalid_ids_raise_under_both_policies(self):
+        keys, values = sample(effects(), 1, [0], 1)
+        bad = [pd.Series([True]), pd.Series([np.bool_(False)], dtype=object),
+               pd.Series(["abc"]), pd.Series(["1.5"]), pd.Series([""]), pd.Series(["-7"]),
+               pd.Series([-1]), pd.Series([2 ** 63], dtype=object),
+               pd.Series([2 ** 64 - 1], dtype=np.uint64), pd.Series([np.inf]),
+               pd.Series([float(BIG)]), pd.Series([1.9]), pd.Series([(1,)], dtype=object)]
+        for column in bad:
+            for missing in ("zero", "raise"):
+                with self.subTest(column=column.tolist(), missing=missing):
+                    with self.assertRaises(ValueError):
+                        gather(keys, values, pd.DataFrame(dict(batter=column)),
+                               ["batter"], missing)
+
+    def test_valid_unknown_follows_policy(self):
+        keys, values = sample(effects(), 1, [0], 1)
+        for column in (pd.Series([404]), pd.Series([404], dtype="Int64"),
+                       pd.Series(["404"]), pd.Series([BIG + 1], dtype=np.int64)):
+            rows = pd.DataFrame(dict(batter=column))
+            np.testing.assert_array_equal(gather(keys, values, rows, ["batter"]), 0.0)
+            with self.assertRaisesRegex(ValueError, "Unknown batter"):
+                gather(keys, values, rows, ["batter"], missing="raise")
+
+    def test_gather_validates_keys_and_columns(self):
+        values = np.zeros((1, 2))
+        rows = pd.DataFrame(dict(batter=[1]))
+        for keys in ((("batter", 1), ("batter", 1)), (("batter", 1), ("catcher", 2)),
+                     (("batter", 1), ("batter", 0)), (("batter", 1), ("batter", 1.5)),
+                     (("batter", 1), ("batter", True))):
+            with self.assertRaises(ValueError):
+                gather(keys, values, rows, ["batter"])
+        with self.assertRaises(ValueError):
+            gather((("batter", 1),), values[:, :1], rows, ["runner"])
+
+    def test_table_uses_the_same_parser(self):
+        e = effects()
+        for ids in ([True, 101, 7, 3, 55, 9], ["abc", 101, 7, 3, 55, 9],
+                    [pd.NA, 101, 7, 3, 55, 9], [2 ** 63, 101, 7, 3, 55, 9],
+                    [1.9, 101, 7, 3, 55, 9], [None, 101, 7, 3, 55, 9],
+                    [-5, 101, 7, 3, 55, 9]):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                su.table(e.assign(entity_id=pd.Series(ids, dtype=object)))
+        with self.assertRaises(ValueError):
+            su.table(e.assign(entity_id=pd.Series([pd.NA, 101, 7, 3, 55, 9], dtype="Int64")))
+        ok = su.table(e.assign(entity_id=pd.Series(["101", 101, 7, 3, 55, 9], dtype=object)))
+        self.assertEqual(ok.entity_id.dtype, np.int64)
+        self.assertEqual(su.table(e.assign(entity_id=e.entity_id.astype("Int64"))
+                                  ).entity_id.tolist(), su.table(e).entity_id.tolist())
+
+
 def toy_match(p_score, match_seed, reps):
     """Synthetic fixture: home wins if it scores on more of 8 Bernoulli turns."""
     rng = np.random.default_rng(match_seed)
