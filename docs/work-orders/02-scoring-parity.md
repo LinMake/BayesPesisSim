@@ -44,3 +44,44 @@ Focused command with src on PYTHONPATH
 ```text
 python -m unittest discover -s tests -p test_scoring_parity.py
 ```
+
+## Usage
+
+Implemented in `src/pesisresearch/scoring_parity.py`. Public API:
+
+- `prior_runs(appearances) -> np.ndarray[int64]` (columns `game_id, period, inning, turn, appearance, runs`; one row per appearance)
+- `fit(history, cutoff_year) -> ParityModel` (frozen dataclass: `cutoff_year`, read-only `beta` of shape 4 for left 1/2/3/4+, `support` DataFrame, `counts` dict)
+- `predict(model, query, baseline, enabled=False) -> np.ndarray[float64]` (query columns `prior, left`)
+
+Runnable synthetic example (run from the repository root with `src` on `PYTHONPATH`):
+
+```python
+import numpy as np
+import pandas as pd
+from pesisresearch.scoring_parity import prior_runs, fit, predict
+
+# 1. Reconstruct prior runs on one row per appearance, before third-base filtering.
+appearances = pd.DataFrame(dict(
+    game_id=1, period=0, inning=[0]*5 + [1]*3, turn=0,
+    appearance=[1, 2, 3, 4, 5, 1, 2, 3], runs=[0, 1, 0, 2, 1, 4, 0, 0]))
+print(prior_runs(appearances))                        # [0 0 1 1 3 0 4 4]
+
+# 2. Training: lone runner on third, supplied chronological parent forecasts.
+history = pd.DataFrame(dict(
+    game_id=1, period=0, inning=0, turn=0, appearance=np.arange(1, 21), origin=3,
+    year=2024, prior=[1]*10 + [2]*10, left=1,
+    attempt_y=[1]*10 + [0]*10, baseline_p=.4))
+model = fit(history, cutoff_year=2025)
+print(np.round(model.beta, 4))                        # [0.9653 0. 0. 0.]
+print(model.support[["band", "n_odd", "n_even", "beta", "status", "converged", "sd"]])
+print(model.counts)  # {'rows': 20, 'trained': 20, 'excluded_future': 0, 'fitted_bands': 1}
+
+# 3. Unlabeled inference on simulated prior runs with injected attempt forecasts.
+query = pd.DataFrame(dict(prior=[1, 2, 3, 1], left=[1, 1, 5, 1]))
+baseline = np.array([.4, .4, .4, 1.])
+print(predict(model, query, baseline))                # inactive: [0.4 0.4 0.4 1. ]
+print(np.round(predict(model, query, baseline, enabled=True), 4))
+# [0.5193 0.2915 0.4 1.]  odd up, even down, unsupported band 4+ and endpoint 1 unchanged
+```
+
+Notes: rows with `year >= cutoff_year` are dropped before any validation or counting. Bands without both parities return `beta = 0` with status `one_parity` or `empty`, and `predict` then returns the baseline bit for bit. Missing `prior` or `left` in a query backs off to the baseline. Invalid values (negative prior, left outside 1–12, non-binary labels, baseline outside the open interval in training, duplicate D) raise `ValueError`.
