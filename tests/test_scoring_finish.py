@@ -294,6 +294,56 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(predict(only_holds, q, 0.42, enabled=True)[0], 0.42)
 
 
+class RegulationScopeTests(unittest.TestCase):
+    """Review of b897cb7: supplied period/inning outside regulation must keep the baseline."""
+
+    def test_owner_mixed_batch_fixture(self):
+        x = pd.DataFrame([dict(game_id=1, period=0, inning=0, turn=0, appearance=1, origin=3,
+                               year=2024, outs=0, slot=1, mask=4, s=4, isolated=True, linked=True,
+                               usable=True, quarantined=False, unaligned=False, evidence="none",
+                               batter=101, state_batter=101, runner=202, opp=401, pitcher=301,
+                               attempt="confirmed", resolution="score", attempt_y=1, success_y=1,
+                               baseline_p=.5, prior=1, left=2)])
+        q = pd.concat([x, x.assign(appearance=2, attempt_y=0, success_y=np.nan, prior=0)],
+                      ignore_index=True)
+        test = pd.concat([x, x.assign(origin=1, mask=1, s=1), x.assign(period=2),
+                          x.assign(inning=4)], ignore_index=True)
+        model = fit(q, 2025)
+        out = predict(model, test, np.full(4, .4), True)
+        self.assertAlmostEqual(out[0], model["role"].loc[(0, 0), "mean"])
+        self.assertNotEqual(out[0], 0.4)
+        self.assertEqual(out[1:].tobytes(), np.full(3, 0.4).tobytes())
+        self.assertEqual(
+            explain(model, test).path.tolist(),
+            ["role", "out_of_scope", "out_of_scope", "out_of_scope"],
+        )
+        off = predict(model, test, np.full(4, .4))
+        self.assertEqual(off.tobytes(), np.full(4, 0.4).tobytes())
+
+    def test_period_and_inning_bounds(self):
+        model = fit(history([1], [1], year=2024), 2025)
+        q = pd.DataFrame(dict(outs=0, slot=1, period=[0, 1, 2, 0, 0, 1], inning=[0, 3, 0, 4, 9, 2]))
+        out = predict(model, q, 0.4, True)
+        inside = np.array([True, True, False, False, False, True])
+        self.assertEqual(out[~inside].tobytes(), np.full(3, 0.4).tobytes())
+        self.assertTrue((out[inside] != 0.4).all())
+        # Each column narrows scope on its own; minimal queries are unaffected.
+        for column in ("period", "inning"):
+            single = q[["outs", "slot", column]]
+            path = explain(model, single).path.tolist()
+            expected = (q[column] <= (1 if column == "period" else 3)).tolist()
+            self.assertEqual([p != "out_of_scope" for p in path], expected)
+        self.assertNotEqual(predict(model, q[["outs", "slot"]], 0.4, True)[2], 0.4)
+
+    def test_invalid_period_or_inning_rejected(self):
+        model = fit(history([1], [1], year=2024), 2025)
+        base = pd.DataFrame(dict(outs=[0], slot=[1]))
+        for column, value in [("period", -1), ("inning", -1), ("period", NAN), ("inning", 0.5)]:
+            for enabled in (False, True):
+                with self.assertRaises(ValueError):
+                    predict(model, base.assign(**{column: value}), 0.4, enabled)
+
+
 class MixTests(unittest.TestCase):
     def test_point_mass_weights(self):
         masses = np.array([[0.2, 0.3, 0.3, 0.2]])

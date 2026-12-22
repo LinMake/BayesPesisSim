@@ -22,6 +22,8 @@ QUERY = ["outs", "slot"]
 SCOPE = ["origin", "mask", "s"]
 ORIGIN = 3
 MASK = 4
+PERIOD_MAX = 1
+INNING_MAX = 3
 OUTS_STRENGTH = 30.0
 ROLE_STRENGTH = 50.0
 JEFFREYS = 0.5
@@ -84,13 +86,19 @@ def _scope(frame):
 
     Only ``outs`` and ``slot`` are required, and a minimal query is entirely in
     scope. Each optional context column that is supplied narrows the scope:
-    ``origin`` must be 3 and ``mask`` must be 4. A supplied ``s`` must be a state
+    ``period`` must be regulation 0-1, ``inning`` must be 0-3 (both must be
+    non-negative integers when supplied), ``origin`` must be 3 and ``mask``
+    must be 4. A supplied ``s`` must be a state
     code 0-23; without ``mask`` it narrows the scope to ``s == 8*outs + 4``, and
     with ``mask`` it must equal ``8*outs + mask`` on in-scope rows or the input
     is rejected as an inconsistent encoding.
     """
     outs = _integers(frame, "outs", 0, 2)
     inside = np.ones(len(frame), dtype=bool)
+    if "period" in frame.columns:
+        inside &= _integers(frame, "period", 0) <= PERIOD_MAX
+    if "inning" in frame.columns:
+        inside &= _integers(frame, "inning", 0) <= INNING_MAX
     if "origin" in frame.columns:
         inside &= _integers(frame, "origin") == ORIGIN
     if "mask" in frame.columns:
@@ -145,8 +153,8 @@ def fit(history, cutoff_year, outs_strength=OUTS_STRENGTH, role_strength=ROLE_ST
     year = _integers(history, "year")
     train = history.loc[year < cutoff_year]
     _integers(train, "game_id", 1)
-    _integers(train, "period", 0, 1)
-    _integers(train, "inning", 0, 3)
+    _integers(train, "period", 0, PERIOD_MAX)
+    _integers(train, "inning", 0, INNING_MAX)
     _integers(train, "turn", 0)
     _integers(train, "appearance", 1)
     if (_integers(train, "origin") != ORIGIN).any():
@@ -208,8 +216,8 @@ def explain(model, query):
 
     The level is ``role`` for a fitted (outs, role) cell, ``outs`` for an unseen
     role, ``global`` for unseen outs and ``baseline`` when the model has no
-    attempts. Rows whose optional ``origin``, ``mask`` or ``s`` context is not a
-    lone runner on third get ``out_of_scope`` with missing estimates (see
+    attempts. Rows whose optional ``period``, ``inning``, ``origin``, ``mask`` or
+    ``s`` context is not a regulation lone runner on third get ``out_of_scope`` with missing estimates (see
     ``predict``). Rows keep the query order. The index is positional.
     """
     _require(query, QUERY, "query")
@@ -257,9 +265,10 @@ def predict(model, query, baseline, enabled=False):
     ignored. Only the conditional success probability is returned.
 
     A minimal query with only ``outs`` and ``slot`` is treated as a lone runner
-    on third. If the query also carries ``origin``, ``mask`` or ``s``, rows that
-    are not a lone runner on third (origin != 3, mask != 4, or s != 8*outs + 4
-    when ``mask`` is absent) keep their baseline exactly, so a mixed simulation
+    on third. If the query also carries ``period``, ``inning``, ``origin``,
+    ``mask`` or ``s``, rows outside that context (period > 1, inning > 3,
+    origin != 3, mask != 4, or s != 8*outs + 4 when ``mask`` is absent) keep
+    their baseline exactly, so a mixed simulation
     grid never has another origin's forecast overwritten. A supplied ``s`` that
     disagrees with ``8*outs + mask`` on an in-scope row is rejected.
     """
