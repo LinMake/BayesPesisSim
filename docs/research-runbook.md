@@ -150,3 +150,5 @@ Then run [fourth-inning termination and OpenOrder](studies/fourth-order.md) to t
 Next, compare [first-inning sequences, regular skips and joker usage](studies/inning-policy.md) on FourthOpen.
 
 Then [audit remaining jokers and test call and slot decisions by appearance](studies/joker-remaining.md).
+
+Next [reconstruct regular positions, skips and run-pair extensions](studies/order-clock.md) on FourthOpen.
