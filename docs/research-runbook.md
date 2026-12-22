@@ -152,3 +152,5 @@ Next, compare [first-inning sequences, regular skips and joker usage](studies/in
 Then [audit remaining jokers and test call and slot decisions by appearance](studies/joker-remaining.md).
 
 Next [reconstruct regular positions, skips and run-pair extensions](studies/order-clock.md) on FourthOpen.
+
+Then [check interrupted turns, recorded skips and late rotation pressure](studies/late-order.md) on CleanClock.
