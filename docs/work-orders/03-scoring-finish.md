@@ -51,8 +51,12 @@ Implemented in `src/pesisresearch/scoring_finish.py`. Public functions:
 
 - `fit(history, cutoff_year, outs_strength=30.0, role_strength=50.0) -> dict` with keys `cutoff_year`, `strengths`, `path`, `global`, `outs`, `role` (tables of alpha, beta, mean, support, successes) and `counts` (rows, future, train, holds, unclassified, unresolved, attempts, successes, failures).
 - `predict(model, query, baseline, enabled=False) -> np.ndarray[float64]`
-- `explain(model, query) -> DataFrame` with alpha, beta, mean, support and fallback `path` (`role`, `outs`, `global` or `baseline`) per query row.
+- `explain(model, query) -> DataFrame` with alpha, beta, mean, support and fallback `path` (`role`, `outs`, `global`, `baseline` or `out_of_scope`) per query row.
 - `mix(masses, failure_cdf, success_cdf, unchanged_cdf, q) -> (n, 125) CDF`
+
+Scope. A minimal query with only `outs` and `slot` is a lone runner on third. When a query also carries `origin`, `mask` or `s` (for example a mixed simulation grid), rows that are not a lone runner on third (origin != 3, mask != 4, or, without `mask`, s != 8*outs + 4) keep their baseline exactly with `enabled=True`, and `explain` reports `out_of_scope` with missing estimates. Supplied `s` must be 0-23 and equal 8*outs + mask on in-scope rows, or the query is rejected in both the enabled and disabled paths. `fit` rejects training rows whose `s` is not 8*outs + 4. Row order and length are never changed.
+
+Attempt-gate independence. The denominator is confirmed attempts with a known score/wound/out label only. Holds are neither counted in it nor required, so the estimate is the same whether or not an attempt gate (#21) has one class and falls back to its baseline.
 
 Rows with `year >= cutoff_year` are removed before any label validation, so malformed or contradictory future rows cannot affect the fit. A success label on a hold or an unclassified row is rejected. `attempt_y=1` with missing `success_y` is counted as `unresolved` and excluded.
 
@@ -79,6 +83,10 @@ print(predict(model, query, baseline))                 # disabled: baseline, bit
 print(predict(model, query, baseline, enabled=True).round(6))  # replaced
 print(explain(model, query).path.tolist())
 
+# Mixed grid: only the lone-third row (origin=3, mask=4, s=8*outs+4) is replaced.
+grid = pd.DataFrame(dict(outs=[0, 0], slot=[2, 2], origin=[1, 3], mask=[1, 4], s=[1, 4]))
+print(predict(model, grid, 0.6, enabled=True).round(6), explain(model, grid).path.tolist())
+
 # Four class masses other, hold, failure, success and three conditional atoms.
 def atom(b):
     c = np.zeros((1, 125)); c[:, b:] = 1; return c
@@ -94,6 +102,7 @@ Output:
 [0.6 0.6 0.6]
 [0.369068 0.371212 0.375   ]
 ['role', 'outs', 'global']
+[0.6      0.369068] ['out_of_scope', 'role']
 [0.5 0.1 0.4]
 ```
 

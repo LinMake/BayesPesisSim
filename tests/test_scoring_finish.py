@@ -193,6 +193,107 @@ class PredictTests(unittest.TestCase):
             predict(None, self.query, 0.5, enabled=True)
 
 
+class ScopeTests(unittest.TestCase):
+    """Review of 4d153f6: optional context must not let predict leave lone-third scope."""
+
+    def setUp(self):
+        # One valid 2024 success at outs=0, slot=1.
+        self.model = fit(history([1], [1], year=2024), 2025)
+
+    def test_reported_off_context_row_keeps_baseline(self):
+        q = pd.DataFrame(dict(outs=[0], slot=[1], origin=[1], mask=[1], s=[1]))
+        out = predict(self.model, q, 0.5, enabled=True)
+        self.assertEqual(out.tobytes(), np.array([0.5]).tobytes())
+        self.assertEqual(explain(self.model, q).path.tolist(), ["out_of_scope"])
+
+    def test_mask_only_query(self):
+        q = pd.DataFrame(dict(outs=[0, 0], slot=[1, 1], mask=[1, 4]))
+        out = predict(self.model, q, [0.5, 0.5], enabled=True)
+        self.assertEqual(out[0], 0.5)
+        self.assertAlmostEqual(out[1], self.model["role"].loc[(0, 0), "mean"])
+        self.assertNotEqual(out[1], 0.5)
+
+    def test_origin_only_and_s_only_queries(self):
+        q = pd.DataFrame(dict(outs=[0, 0], slot=[1, 1], origin=[1, 3]))
+        out = predict(self.model, q, 0.5, enabled=True)
+        self.assertEqual(out[0], 0.5)
+        self.assertNotEqual(out[1], 0.5)
+        q = pd.DataFrame(dict(outs=[1, 1, 2], slot=[1, 1, 1], s=[12, 9, 20]))
+        out = predict(self.model, q, 0.5, enabled=True)
+        self.assertEqual(out[1], 0.5)
+        self.assertNotEqual(out[0], 0.5)
+        self.assertNotEqual(out[2], 0.5)
+
+    def test_minimal_query_still_supported(self):
+        q = pd.DataFrame(dict(outs=[0], slot=[1]))
+        out = predict(self.model, q, 0.5, enabled=True)
+        self.assertAlmostEqual(out[0], self.model["role"].loc[(0, 0), "mean"])
+
+    def test_mixed_grid_disabled_enabled_and_order(self):
+        q = pd.DataFrame(
+            dict(
+                outs=[0, 1, 0, 2, 1, 0],
+                slot=[1, 4, 1, 12, 7, 1],
+                origin=[1, 3, 3, 2, 3, 3],
+                mask=[1, 4, 4, 6, 5, 4],
+                s=[1, 12, 4, 22, 13, 4],
+            ),
+            index=[9, 3, 3, 0, 1, 2],
+        )
+        copy = q.copy()
+        baseline = np.array([0.11, 0.22, 0.33, 0.44, 0.55, 0.66])
+        off = predict(self.model, q, baseline)
+        self.assertEqual(off.tobytes(), baseline.tobytes())
+        on = predict(self.model, q, baseline, enabled=True)
+        inside = np.array([False, True, True, False, False, True])
+        self.assertEqual(on[~inside].tobytes(), baseline[~inside].tobytes())
+        minimal = predict(self.model, q[["outs", "slot"]], baseline, enabled=True)
+        np.testing.assert_array_equal(on[inside], minimal[inside])
+        self.assertTrue((on[inside] != baseline[inside]).all())
+        self.assertEqual(
+            explain(self.model, q).path.tolist(),
+            ["out_of_scope", "global", "role", "out_of_scope", "out_of_scope", "role"],
+        )
+        # Reversing the rows reverses the output; nothing is reordered or mutated.
+        rev = predict(self.model, q.iloc[::-1], baseline[::-1], enabled=True)
+        np.testing.assert_array_equal(rev, on[::-1])
+        pd.testing.assert_frame_equal(q, copy)
+
+    def test_inconsistent_s_rejected(self):
+        bad = pd.DataFrame(dict(outs=[1, 0], slot=[1, 1], origin=[3, 1], mask=[4, 1], s=[4, 1]))
+        for enabled in (False, True):
+            with self.assertRaises(ValueError):
+                predict(self.model, bad, 0.5, enabled)
+        # An off-scope row with its own encoding is not checked against lone third.
+        ok = bad.assign(s=[12, 7])
+        predict(self.model, ok, 0.5, True)
+        for column, value in [("s", 24), ("s", -1), ("mask", 8), ("origin", NAN)]:
+            with self.assertRaises(ValueError):
+                predict(self.model, bad.assign(s=[12, 1]).assign(**{column: value}), 0.5)
+
+    def test_fit_rejects_inconsistent_s(self):
+        with self.assertRaises(ValueError):
+            fit(history([1], [1]).assign(s=12), 2024)
+        good = fit(history([1], [1], outs=1).assign(s=12, mask=4), 2024)
+        self.assertEqual(good["counts"]["attempts"], 1)
+
+    def test_denominator_independent_of_attempt_gate(self):
+        # An attempt gate fitted on this history has one class (all attempts, or
+        # no attempts) and would fall back. The success rate uses only confirmed
+        # attempts with a known outcome, so holds neither enter nor are required.
+        attempts = history([1, 1, 1], [1, 0, 0])
+        all_attempts = fit(attempts, 2024)
+        self.assertAlmostEqual(all_attempts["global"]["mean"], 0.375)
+        self.assertEqual(all_attempts["counts"]["holds"], 0)
+        with_holds = fit(acceptance(), 2024)
+        for key in ["alpha", "beta", "mean", "support", "successes"]:
+            self.assertEqual(all_attempts["global"][key], with_holds["global"][key])
+        pd.testing.assert_frame_equal(all_attempts["role"], with_holds["role"].loc[all_attempts["role"].index])
+        only_holds = fit(history([0] * 5, [NAN] * 5), 2024)
+        q = pd.DataFrame(dict(outs=[0], slot=[1]))
+        self.assertEqual(predict(only_holds, q, 0.42, enabled=True)[0], 0.42)
+
+
 class MixTests(unittest.TestCase):
     def test_point_mass_weights(self):
         masses = np.array([[0.2, 0.3, 0.3, 0.2]])

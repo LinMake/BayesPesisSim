@@ -19,6 +19,7 @@ KEYS = ["game_id", "period", "inning", "turn", "appearance"]
 D = KEYS + ["origin"]
 REQUIRED = D + ["year", "outs", "slot", "attempt_y", "success_y"]
 QUERY = ["outs", "slot"]
+SCOPE = ["origin", "mask", "s"]
 ORIGIN = 3
 MASK = 4
 OUTS_STRENGTH = 30.0
@@ -78,6 +79,33 @@ def _context(frame):
     return outs, (slot - 1) // 3
 
 
+def _scope(frame):
+    """Return a boolean mask of rows that are a lone runner on third.
+
+    Only ``outs`` and ``slot`` are required, and a minimal query is entirely in
+    scope. Each optional context column that is supplied narrows the scope:
+    ``origin`` must be 3 and ``mask`` must be 4. A supplied ``s`` must be a state
+    code 0-23; without ``mask`` it narrows the scope to ``s == 8*outs + 4``, and
+    with ``mask`` it must equal ``8*outs + mask`` on in-scope rows or the input
+    is rejected as an inconsistent encoding.
+    """
+    outs = _integers(frame, "outs", 0, 2)
+    inside = np.ones(len(frame), dtype=bool)
+    if "origin" in frame.columns:
+        inside &= _integers(frame, "origin") == ORIGIN
+    if "mask" in frame.columns:
+        inside &= _integers(frame, "mask", 0, 7) == MASK
+    if "s" in frame.columns:
+        s = _integers(frame, "s", 0, 23)
+        expected = 8 * outs + MASK
+        if "mask" in frame.columns:
+            if (inside & (s != expected)).any():
+                raise ValueError("s is inconsistent with 8*outs + mask")
+        else:
+            inside &= s == expected
+    return inside
+
+
 def _posterior(successes, n, mean, strength):
     alpha = successes + strength * mean
     beta = n - successes + strength * (1 - mean)
@@ -125,6 +153,8 @@ def fit(history, cutoff_year, outs_strength=OUTS_STRENGTH, role_strength=ROLE_ST
         raise ValueError("Only a lone runner on third (origin=3) is supported")
     if "mask" in train.columns and (_integers(train, "mask") != MASK).any():
         raise ValueError("Only a lone runner on third (mask=4) is supported")
+    if "s" in train.columns and not _scope(train).all():
+        raise ValueError("s is inconsistent with a lone runner on third (8*outs + 4)")
     if train.duplicated(D).any():
         raise ValueError("Duplicate training D")
     outs, role = _context(train)
@@ -178,10 +208,13 @@ def explain(model, query):
 
     The level is ``role`` for a fitted (outs, role) cell, ``outs`` for an unseen
     role, ``global`` for unseen outs and ``baseline`` when the model has no
-    attempts. Rows keep the query order. The index is positional.
+    attempts. Rows whose optional ``origin``, ``mask`` or ``s`` context is not a
+    lone runner on third get ``out_of_scope`` with missing estimates (see
+    ``predict``). Rows keep the query order. The index is positional.
     """
     _require(query, QUERY, "query")
     outs, role = _context(query)
+    inside = _scope(query)
     n = len(query)
     result = pd.DataFrame(
         dict(
@@ -189,7 +222,7 @@ def explain(model, query):
             beta=np.full(n, np.nan),
             mean=np.full(n, np.nan),
             support=np.zeros(n, dtype=np.int64),
-            path=np.full(n, "baseline", dtype=object),
+            path=np.where(inside, "baseline", "out_of_scope").astype(object),
         )
     )
     if model["global"]["support"] == 0:
@@ -207,6 +240,9 @@ def explain(model, query):
             values[found] = table[column].to_numpy()[pos[found]]
             result[column] = values
         result.loc[found, "path"] = level
+    result.loc[~inside, ["alpha", "beta", "mean"]] = np.nan
+    result.loc[~inside, "support"] = 0
+    result.loc[~inside, "path"] = "out_of_scope"
     return result
 
 
@@ -219,6 +255,13 @@ def predict(model, query, baseline, enabled=False):
     fall back to their outs mean, unseen outs to the global rate, and a model
     without any attempts keeps the baseline. Label columns on the query are
     ignored. Only the conditional success probability is returned.
+
+    A minimal query with only ``outs`` and ``slot`` is treated as a lone runner
+    on third. If the query also carries ``origin``, ``mask`` or ``s``, rows that
+    are not a lone runner on third (origin != 3, mask != 4, or s != 8*outs + 4
+    when ``mask`` is absent) keep their baseline exactly, so a mixed simulation
+    grid never has another origin's forecast overwritten. A supplied ``s`` that
+    disagrees with ``8*outs + mask`` on an in-scope row is rejected.
     """
     _require(query, QUERY, "query")
     base = np.asarray(baseline, dtype=np.float64)
@@ -231,12 +274,13 @@ def predict(model, query, baseline, enabled=False):
     if not np.isfinite(base).all() or (base < 0).any() or (base > 1).any():
         raise ValueError("baseline must be finite probabilities")
     _context(query)
+    _scope(query)
     if not enabled:
         return base
     if model is None:
         raise ValueError("An enabled prediction needs a fitted model")
     table = explain(model, query)
-    fitted = table.path.ne("baseline").to_numpy()
+    fitted = table.path.isin(["role", "outs", "global"]).to_numpy()
     base[fitted] = table["mean"].to_numpy()[fitted]
     return base
 
