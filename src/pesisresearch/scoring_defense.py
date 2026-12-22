@@ -3,8 +3,10 @@
 Work order 06. Offline estimation layer, not wired into any simulator or production default.
 
 Target: success_y (the starting runner scored) among confirmed scoring attempts (attempt_y = 1)
-that start with a lone runner on third (origin = 3, and mask = 4 when a mask column is given).
-Holds (attempt_y = 0) and unknown attempts or outcomes are dropped and counted. Every training
+in regulation (period 0-1, inning 0-3) that start with a lone runner on third (origin = 3, and
+mask = 4 when a mask column is given). Extra-period or extra-inning rows, holds (attempt_y = 0)
+and unknown attempts or outcomes are dropped and counted; a success_y on a hold or on an unknown
+attempt is a contradiction and raises. Every training
 row carries baseline_p, an injected, strictly interior, chronological conditional success
 probability from the parent model (which already includes any enabled offensive effects).
 
@@ -54,7 +56,9 @@ GTOL = 1e-8
 MAXITER = 100
 INT64_MAX = np.iinfo(np.int64).max
 EXACT = 2**53
-STAGES = ["rows", "post_cutoff", "past", "not_lone_third", "hold", "unknown", "missing_id", "used"]
+# Regulation bounds of the shared contract; larger values are valid extra periods/innings.
+REGULATION = dict(period=1, inning=3)
+STAGES = ["rows", "post_cutoff", "past", "non_regulation", "not_lone_third", "hold", "unknown", "missing_id", "used"]
 COLUMNS = ["mode", "field", "entity_id", "n", "hits", "delta", "sd", "prior_sd", "partners"]
 COLUMNS += ["sd_method"]
 
@@ -141,9 +145,27 @@ def _inversion(frame, opp, missing):
                 raise ValueError(f"opp equals the batting team column {c!r}: home/away inversion")
 
 
+def _regulation(frame):
+    """Regulation rows, gating independently on each supplied period/inning column.
+
+    Negative values are malformed and raise; values above the regulation bound are valid extra
+    periods or innings and are simply outside the population.
+    """
+    ok = np.ones(len(frame), bool)
+    for c, top in REGULATION.items():
+        if c in frame:
+            v = _integers(frame[c], c)
+            if (v < 0).any():
+                raise ValueError(f"{c}: negative values")
+            ok &= v <= top
+    return ok
+
+
 def _lone_third(frame):
-    """Rows starting with a lone runner on third; mask is checked only when supplied."""
-    ok = _integers(frame["origin"], "origin") == 3
+    """Lone-third starts, gating independently on each supplied origin/mask column."""
+    ok = np.ones(len(frame), bool)
+    if "origin" in frame:
+        ok &= _integers(frame["origin"], "origin") == 3
     if "mask" in frame:
         ok &= _integers(frame["mask"], "mask") == 4
     return ok
@@ -198,7 +220,9 @@ def fit(history, cutoff_year, mode="joint", pitcher_sd=0.20, team_sd=0.20):
     success_y, baseline_p and the mode's ID fields (pitcher, opp); `mask`, `team` and `offense`
     are optional checks. Rows with year >= cutoff_year are dropped before any validation of
     labels, IDs, vocabulary or support, so future rows cannot change the fit. The remaining
-    rows must have unique D keys and consistent labels (no success label on a hold).
+    rows must have unique D keys, positive appearance numbers, non-negative period/inning and
+    consistent labels (no success label on a hold or on an unknown attempt). Only regulation
+    rows (period 0-1, inning 0-3) are used; levels, support and partners come from used rows only.
 
     Returns a model dict: mode, fields, prior_sd, levels/delta/sd/n/hits/partners per field
     (sorted int64 IDs), single_partner, exclusions (sequential counts, STAGES order), n,
@@ -223,14 +247,19 @@ def fit(history, cutoff_year, mode="joint", pitcher_sd=0.20, team_sd=0.20):
         raise ValueError("Missing appearance key values")
     if h.duplicated(D).any():
         raise ValueError("Duplicate training appearance keys D")
+    if (_integers(h["appearance"], "appearance") < 1).any():
+        raise ValueError("appearance numbers must be positive")
+    regulation = _regulation(h)
     attempt = _binary(h["attempt_y"], "attempt_y")
     success = _binary(h["success_y"], "success_y")
     if ((attempt == 0) & ~np.isnan(success)).any():
         raise ValueError("success_y set on a hold (attempt_y = 0)")
+    if (np.isnan(attempt) & ~np.isnan(success)).any():
+        raise ValueError("success_y set while attempt_y is unknown")
     ids = {c: _ids(h[c], c) for c in FIELDS if c in h}
     if "opp" in ids:
         _inversion(h, *ids["opp"])
-    third = _lone_third(h)
+    third = regulation & _lone_third(h)
     hold = third & (attempt == 0)
     unknown = third & ~hold & (np.isnan(attempt) | np.isnan(success))
     labelled = third & ~hold & ~unknown
@@ -239,7 +268,8 @@ def fit(history, cutoff_year, mode="joint", pitcher_sd=0.20, team_sd=0.20):
         absent |= ids[c][1]
     use = labelled & ~absent
     counts.update(
-        not_lone_third=int((~third).sum()),
+        non_regulation=int((~regulation).sum()),
+        not_lone_third=int((regulation & ~third).sum()),
         hold=int(hold.sum()),
         unknown=int(unknown.sum()),
         missing_id=int((labelled & absent).sum()),
@@ -337,9 +367,11 @@ def effects(model):
 def predict(model, query, baseline, enabled=False):
     """Scoring probabilities for unlabeled query rows (projected pitcher and opp IDs).
 
-    baseline is the parent probability per query row. Disabled, without a model, for zero total
-    effect, for boundary baselines (0 or 1) and for rows outside the lone-third start (when
-    origin/mask are supplied) the exact baseline value is returned as float64. Otherwise
+    baseline is the parent probability per query row. Context columns are optional and gated
+    independently: a row whose supplied origin is not 3, mask not 4, period above 1 or inning
+    above 3 keeps its exact baseline; absent context columns do not restrict (pitcher/opp-only
+    queries are valid). Disabled, without a model, for zero total effect, for boundary
+    baselines (0 or 1) and for ineligible rows the exact baseline value is returned as float64. Otherwise
     expit(logit(baseline) + sum of known deltas); unknown or missing IDs contribute zero.
     The query is never mutated or reordered. Malformed IDs or baselines raise ValueError.
     """
@@ -363,8 +395,6 @@ def predict(model, query, baseline, enabled=False):
         pos = np.minimum(np.searchsorted(levels, ids), len(levels) - 1)
         found = ~missing & (levels[pos] == ids)
         shift[found] += model["delta"][c][pos[found]]
-    active = (shift != 0) & (base > 0) & (base < 1)
-    if "origin" in query:
-        active &= _lone_third(query)
+    active = (shift != 0) & (base > 0) & (base < 1) & _regulation(query) & _lone_third(query)
     base[active] = expit(logit(base[active]) + shift[active])
     return base

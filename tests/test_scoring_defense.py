@@ -267,21 +267,24 @@ class FallbackTests(unittest.TestCase):
         h = rows([(1, 1, 10, 6), (2, 2, 10, 3)])
         h.loc[0, "attempt_y"], h.loc[0, "success_y"] = 0, np.nan  # hold
         h.loc[1, "success_y"] = np.nan  # unknown outcome
-        h.loc[2, "attempt_y"] = np.nan  # unknown attempt
+        h.loc[2, ["attempt_y", "success_y"]] = np.nan  # unknown attempt
         h.loc[3, "origin"] = 2  # not from third
         h["mask"] = 4
         h.loc[4, "mask"] = 6  # third not alone
         h["pitcher"] = h.pitcher.astype(object)
         h.loc[5, "pitcher"] = None  # joint needs both IDs
+        h.loc[6, "period"] = 2  # extra period
+        h.loc[7, "inning"] = 4  # extra inning
         joint = sd.fit(h, 2025)["exclusions"]
         self.assertEqual(
             joint,
-            dict(rows=20, post_cutoff=0, past=20, not_lone_third=2, hold=1, unknown=2,
-                 missing_id=1, used=14),
+            dict(rows=20, post_cutoff=0, past=20, non_regulation=2, not_lone_third=2, hold=1,
+                 unknown=2, missing_id=1, used=12),
         )
+        self.assertEqual(list(joint), sd.STAGES)
         team = sd.fit(h, 2025, mode="team")
-        self.assertEqual(team["exclusions"]["used"], 15)
-        self.assertEqual(sd.effects(team).n.sum(), 15)
+        self.assertEqual(team["exclusions"]["used"], 13)
+        self.assertEqual(sd.effects(team).n.sum(), 13)
 
     def test_no_input_mutation(self):
         h = crossed()
@@ -355,6 +358,111 @@ class ValidationTests(unittest.TestCase):
         h.loc[0, ["attempt_y", "success_y", "baseline_p"]] = [0, np.nan, np.nan]
         m = sd.fit(h, 2025)
         self.assertEqual(m["exclusions"]["hold"], 1)
+
+
+def one(**changes):
+    """One 2024 confirmed lone-third success at baseline .5 for pitcher 301 and opp 401."""
+    r = dict(game_id=1, period=0, inning=1, turn=1, appearance=1, origin=3, mask=4, year=2024,
+             attempt_y=1, success_y=1, baseline_p=0.5, pitcher=301, opp=401)
+    r.update(changes)
+    return pd.DataFrame([r])
+
+
+class ScopeRegressionTests(unittest.TestCase):
+    """Round-2 review: defense must apply only inside the regulation lone-third population."""
+
+    Q = pd.DataFrame(dict(pitcher=[301], opp=[401]))
+
+    def test_extra_period_success_is_not_used(self):
+        # Reported: period=2 success shifted the prediction to .50980269.
+        for change in [dict(period=2), dict(inning=4), dict(period=3, inning=5)]:
+            m = sd.fit(one(**change), 2025)
+            self.assertEqual(m["n"], 0)
+            self.assertEqual(m["exclusions"]["non_regulation"], 1)
+            self.assertEqual(sd.effects(m).shape[0], 0)
+            np.testing.assert_array_equal(sd.predict(m, self.Q, [0.5], enabled=True), [0.5])
+        # The same row in regulation is used (the reported .50980269).
+        m = sd.fit(one(), 2025)
+        self.assertAlmostEqual(sd.predict(m, self.Q, [0.5], enabled=True)[0], 0.50980269, 8)
+
+    def test_extra_period_history_cannot_change_levels_or_support(self):
+        h = crossed().assign(mask=4)
+        base = sd.fit(h, 2025)
+        # Contradictory labels on extra periods/innings, with new and existing IDs.
+        extra = pd.concat(
+            [
+                crossed().assign(mask=4, period=2, success_y=lambda d: 1 - d.success_y),
+                rows([(7, 8, 30, 30)], start=5000).assign(mask=4, inning=4),
+                rows([(1, 9, 30, 0)], start=6000).assign(mask=4, period=3, inning=6),
+            ],
+            ignore_index=True,
+        )
+        both = sd.fit(pd.concat([h, extra], ignore_index=True), 2025)
+        pd.testing.assert_frame_equal(sd.effects(base), sd.effects(both))
+        for c in sd.FIELDS:
+            np.testing.assert_array_equal(base["levels"][c], both["levels"][c])
+            np.testing.assert_array_equal(base["partners"][c], both["partners"][c])
+        self.assertEqual(both["single_partner"], base["single_partner"])
+        self.assertEqual(both["n"], base["n"])
+        self.assertEqual(both["exclusions"]["non_regulation"], len(extra))
+
+    def test_mixed_query_with_and_without_origin(self):
+        # Reported: mask=1 without origin returned .50980269 instead of .5.
+        m = sd.fit(one(), 2025)
+        shifted = sd.predict(m, self.Q, [0.5], enabled=True)[0]
+        self.assertNotEqual(shifted, 0.5)
+        q = pd.DataFrame(dict(pitcher=[301] * 6, opp=[401] * 6, mask=[4, 1, 4, 4, 4, 0],
+                              period=[0, 0, 2, 1, 0, 0], inning=[1, 1, 1, 3, 4, 0]))
+        b = np.array([0.5] * 6)
+        eligible = [True, False, False, True, False, False]
+        expected = np.where(eligible, shifted, 0.5)
+        np.testing.assert_array_equal(sd.predict(m, q, b, enabled=True), expected)
+        with_origin = q.assign(origin=[3, 3, 3, 1, 3, 3])
+        expected[3] = 0.5  # origin 1 is unsupported on its own
+        np.testing.assert_array_equal(sd.predict(m, with_origin, b, enabled=True), expected)
+        # Each column gates independently; origin alone, mask alone, period alone.
+        for col, good, bad in [("origin", 3, 2), ("mask", 4, 5), ("period", 1, 2), ("inning", 3, 4)]:
+            out = sd.predict(m, self.Q.assign(**{col: [good]}), [0.5], enabled=True)
+            self.assertEqual(out[0], shifted)
+            out = sd.predict(m, self.Q.assign(**{col: [bad]}), [0.5], enabled=True)
+            self.assertEqual(out[0], 0.5)
+        # Pitcher/opp-only queries stay valid, as do single-component ones.
+        q = pd.DataFrame(dict(pitcher=[301, None, 999], opp=[401, 401, None]))
+        out = sd.predict(m, q, [0.3, 0.3, 0.3], enabled=True)
+        self.assertGreater(out[0], out[1])
+        self.assertGreater(out[1], 0.3)
+        self.assertEqual(out[2], 0.3)
+
+    def test_success_with_unknown_attempt_raises(self):
+        for success in [1, 0]:
+            with self.assertRaisesRegex(ValueError, "attempt_y is unknown"):
+                sd.fit(one(attempt_y=np.nan, success_y=success), 2025)
+        # Both unknown is a valid sparse case, counted as unknown.
+        m = sd.fit(one(attempt_y=np.nan, success_y=np.nan), 2025)
+        self.assertEqual(m["exclusions"]["unknown"], 1)
+        # The contradiction is ignored beyond the cutoff.
+        later = sd.fit(pd.concat([one(), one(year=2025, attempt_y=np.nan)]), 2025)
+        self.assertEqual(later["n"], 1)
+
+    def test_regulation_and_appearance_validation(self):
+        for change, pattern in [
+            (dict(appearance=0), "appearance numbers must be positive"),
+            (dict(appearance=-1), "appearance numbers must be positive"),
+            (dict(appearance=1.5), "appearance: non-integer"),
+            (dict(period=-1), "period: negative"),
+            (dict(inning=-1), "inning: negative"),
+            (dict(period=0.5), "period: non-integer"),
+        ]:
+            with self.assertRaisesRegex(ValueError, pattern):
+                sd.fit(one(**change), 2025)
+            # The same malformed values after the cutoff cannot affect the fit.
+            m = sd.fit(pd.concat([one(), one(game_id=2, year=2025, **change)]), 2025)
+            self.assertEqual(m["n"], 1)
+        m = sd.fit(one(), 2025)
+        with self.assertRaisesRegex(ValueError, "period: negative"):
+            sd.predict(m, self.Q.assign(period=[-1]), [0.5], enabled=True)
+        # Disabled prediction never inspects context.
+        np.testing.assert_array_equal(sd.predict(m, self.Q.assign(period=[-1]), [0.5]), [0.5])
 
 
 class DocumentationTests(unittest.TestCase):

@@ -59,7 +59,9 @@ python -m unittest discover -s tests -p test_scoring_defense.py
 - `effects(model) -> DataFrame` with columns mode, field, entity_id, n, hits, delta, sd, prior_sd, partners, sd_method
 - `predict(model, query, baseline, enabled=False) -> np.ndarray` (float64)
 
-Fields are `pitcher` and `opp` (defending team); mode `"team"` fits field `opp`. Training keeps rows with `year < cutoff_year` first, then lone-third starts (origin 3, mask 4 when a mask column is present) with `attempt_y = 1` and a known `success_y`. `exclusions` counts the sequential stages rows, post_cutoff, past, not_lone_third, hold, unknown, missing_id, used. Joint training needs both IDs. At prediction any known component is added and unknown or missing IDs add zero.
+Fields are `pitcher` and `opp` (defending team); mode `"team"` fits field `opp`. Training keeps rows with `year < cutoff_year` first; only then are keys, labels, IDs and context validated. It then keeps regulation rows (period 0–1, inning 0–3), lone-third starts (origin 3, mask 4 when a mask column is present) with `attempt_y = 1` and a known `success_y`. Extra-period or extra-inning rows are valid but excluded and counted, so they cannot change fitted levels, support or partners. Negative period/inning, non-positive appearance numbers, and a `success_y` on a hold or on an unknown `attempt_y` raise `ValueError` (consistent with work orders 04/05). `exclusions` counts the sequential stages rows, post_cutoff, past, non_regulation, not_lone_third, hold, unknown, missing_id, used. Joint training needs both IDs.
+
+At prediction any known component is added and unknown or missing IDs add zero. Context columns are optional and gated independently: if the query supplies `origin`, `mask`, `period` or `inning`, a row with origin ≠ 3, mask ≠ 4, period > 1 or inning > 3 keeps its exact baseline, whether or not the other context columns are present. A pitcher/opp-only query is treated as in scope.
 
 Estimation is hierarchical MAP, not posterior sampling: damped Newton on the summed Bernoulli log likelihood with offset `logit(baseline_p)` plus `sum(b^2) / (2 SD^2)`, no global intercept and no centring. A fit raises `ValueError` if the largest absolute gradient stays above `GTOL = 1e-8` after 100 steps. The model reports `converged`, `iterations`, `gradient`, `objective` and `prior_sd`. `sd` is `1 / sqrt(diag(penalised curvature))` at the mode. This is exact Laplace in single-field modes and labelled `diagonal_laplace` in joint mode, where it ignores the pitcher-team correlation.
 
@@ -103,7 +105,7 @@ joint pitcher          1 40    12 -0.2291 0.1694       0.2         2 diagonal_la
 joint pitcher          2 40    28  0.2291 0.1694       0.2         2 diagonal_laplace
 joint     opp          1 40    16 -0.1147 0.1694       0.2         2 diagonal_laplace
 joint     opp          2 40    24  0.1147 0.1694       0.2         2 diagonal_laplace
-{'rows': 80, 'post_cutoff': 0, 'past': 80, 'not_lone_third': 0, 'hold': 0, 'unknown': 0, 'missing_id': 0, 'used': 80} {'pitcher': 0, 'opp': 0} 3
+{'rows': 80, 'post_cutoff': 0, 'past': 80, 'non_regulation': 0, 'not_lone_third': 0, 'hold': 0, 'unknown': 0, 'missing_id': 0, 'used': 80} {'pitcher': 0, 'opp': 0} 3
 [0.321  0.4278 0.4    1.    ]
 [0.4 0.4 0.4 1. ]
 ```
