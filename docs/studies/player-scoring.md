@@ -56,3 +56,9 @@ M3a had the lowest match log loss in each stream. Its pooled difference from M0 
 Reprice averaged forecasts using the original fixture IDs and outcomes. Annual accounts restart at €1,000. The separate all-years ledger compounds continuously. Coverage was 220/226 fixtures in 2025 and 222/222 in 2026. The reference quarter-Kelly policy uses a 10% minimum edge and a 5% cap. M3a and M3b selected the same 107 bets as M1 and M2. Summed annual profits were €18.44, −€1.93, −€1.43, €1.28 and €1.59 for M0 through M3b. Both runner arms lost €598.50 on the same €50 flat-stake check. Unfunded flat strategies are flagged instead of borrowing. Results were sensitive to large wins, price anomalies, thresholds and seeds. They do not establish profitability.
 
 See [M2 results](https://github.com/LinMake/BayesPesisSim/issues/30#issuecomment-7962054408), [censoring](https://github.com/LinMake/BayesPesisSim/issues/30#issuecomment-7962233173) and [M3 results](https://github.com/LinMake/BayesPesisSim/issues/30#issuecomment-7963238970) for seasonal metrics, drawdowns, sensitivity checks and limitations.
+
+### Reproducing a runner report
+
+Run `python scripts/compare_batter.py --runners` with the original private study archives and prices. Each stream follows the annual files recorded by the runner study back to its batter and context snapshots. The comparison records manifest and input hashes, checks simulation settings and rejects differences in the odds, staking settings or priced years before combining ledgers.
+
+Pass the completed folder name to `python scripts/runner_summary.py --comparison RunnerComparison_<timestamp>`. The report reads the verified comparison files alone and writes to `runner_review/<comparison>/` under the output root. Omitting the selector uses the latest completed comparison. Rebuild legacy comparisons that lack `stream_structure.csv` before using this report.

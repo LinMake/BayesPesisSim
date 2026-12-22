@@ -15,6 +15,7 @@ from . import scoring_runner as runner
 from .archive import completed
 from .bankroll import evaluate_bankroll
 from .common import Snapshot
+from .comparison_inputs import manifest, parent as archived_parent
 from .conditional import credit_tables
 from .hitter import factors
 from .horizon import groups, load_baseline, structure
@@ -379,12 +380,14 @@ def match_report(out, d, folds, stream, enabled, m2=False, m3=False):
         if not enabled:
             raise ValueError("Batter requires M1")
         models.append(BATTER)
-        parents = finish_parent(ROOT, stream)
+        if not m3:
+            parents = finish_parent(ROOT, stream)
     if m3:
         if not m2:
             raise ValueError("Runner comparison needs M1 and M2")
         models.extend([RUNNER, BOTH])
         batter_archive = completed(ROOT, f"BatterStudy{stream}")
+        parents = archived_parent(ROOT, manifest(batter_archive), f"FinishStudy{stream}", SUCCESS)
     cfg = out.config["research"]
     cfg.update(
         reference=CONTROL,

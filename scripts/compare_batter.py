@@ -2,9 +2,9 @@
 import numpy as np
 import pandas as pd
 
-from bayespesissim.config import OUTPUT
+from bayespesissim.config import OUTPUT, ROOT
 from pesisresearch.archive import completed
-from pesisresearch.finish_study import finish_parent
+from pesisresearch.comparison_inputs import freeze_stream
 from pesisresearch.bankroll import evaluate_bankroll, describe
 from pesisresearch.common import Snapshot
 from pesisresearch.metrics import evaluate, paired
@@ -47,27 +47,35 @@ def main(runners=False):
     cfg.update(reference=models[0], methods=models, experiment=experiment)
     out.config["betting"]["support"] = [0]
     runs, differences, ledgers = [], [], []
+    odds = ROOT / "data/odds.csv"
+    out.source(odds)
+    odds_hash = out.inputs.get(str(odds))
+    structure = []
     for k in range(4):
         folder = completed(
             OUTPUT / "research", f"RunnerFinish{k}" if runners else f"BatterStudy{k}"
         )
+        sources = freeze_stream(out, folder, k, runners, odds_hash)
+        for source in sources:
+            structure.append(pd.read_csv(source / "simulated.csv").assign(stream=k))
         g = pd.read_csv(
-            out.source(folder / "forecasts.csv"), parse_dates=["day"], float_precision="round_trip"
+            folder / "forecasts.csv", parse_dates=["day"], float_precision="round_trip"
         ).set_index("game_id", verify_integrity=True)
         if len(g) != 900 or not g[models].apply(lambda x: x.between(0, 1)).all().all():
             raise ValueError(f"Invalid forecasts in stream {k}")
-        parent = finish_parent(OUTPUT / "research", k) / "forecasts.csv"
-        old = pd.read_csv(out.source(parent), float_precision="round_trip").set_index("game_id")
+        parent = sources[0] / "forecasts.csv"
+        old = pd.read_csv(parent, float_precision="round_trip").set_index("game_id")
         pd.testing.assert_frame_equal(g[models[:2]], old[models[:2]], check_exact=True)
         if runners:
-            parent = completed(OUTPUT / "research", f"BatterStudy{k}") / "forecasts.csv"
-            old = pd.read_csv(out.source(parent), float_precision="round_trip").set_index("game_id")
+            parent = sources[1] / "forecasts.csv"
+            old = pd.read_csv(parent, float_precision="round_trip").set_index("game_id")
             pd.testing.assert_frame_equal(g[models[:3]], old[models[:3]], check_exact=True)
         if runs:
             pd.testing.assert_frame_equal(g.drop(columns=models), runs[0].drop(columns=models))
         runs.append(g)
-        if (folder / "bankroll.csv").is_file():
-            ledgers.append(pd.read_csv(out.source(folder / "bankroll.csv")).assign(stream=str(k)))
+        if odds_hash is not None:
+            ledgers.append(pd.read_csv(folder / "bankroll.csv").assign(stream=str(k)))
+    out.write("stream_structure", pd.concat(structure, ignore_index=True))
     avg = runs[0].copy()
     avg[models] = np.mean([g[models].values for g in runs], axis=0)
     out.write("forecasts", avg.reset_index())
@@ -91,6 +99,8 @@ def main(runners=False):
                 )
     out.write("comparisons", differences)
     note = evaluate_bankroll(out, avg, models)
+    if out.inputs.get(str(odds)) != odds_hash or odds.is_file() != (odds_hash is not None):
+        raise ValueError("Prices changed during comparison")
     if not (out.folder / "bankroll.csv").exists():
         out.finish("Forecast metrics only. " + note)
         return

@@ -4,13 +4,33 @@ import numpy as np
 from bayespesissim.betting.bankroll import settle
 from bayespesissim.config import OUTPUT
 from pesisresearch.archive import completed
-from pesisresearch.finish_study import finish_parent
+from pesisresearch.comparison_inputs import manifest, verified
+from argparse import ArgumentParser
 from pesisresearch.bankroll import describe
 
 root = OUTPUT / "research"
-d = completed(root, "RunnerComparison")
-target = OUTPUT / "runner_review"
-target.mkdir(exist_ok=True)
+parser = ArgumentParser()
+parser.add_argument("--comparison", help="Completed RunnerComparison directory name")
+args = parser.parse_args()
+d = root / args.comparison if args.comparison else completed(root, "RunnerComparison")
+if d.parent != root or not d.name.startswith("RunnerComparison_"):
+    parser.error("Expected a RunnerComparison snapshot name")
+meta = manifest(d)
+if "stream_structure.csv" not in meta["outputs"]:
+    raise ValueError("Rebuild this legacy comparison with compare_batter.py --runners")
+for name in (
+    "stream_structure",
+    "metrics",
+    "comparisons",
+    "all_strategies",
+    "flat",
+    "prices",
+    "coverage",
+):
+    verified(d, meta, name + ".csv")
+initial = meta["config"]["betting"]["initial_bankroll"]
+target = OUTPUT / "runner_review" / d.name
+target.mkdir(parents=True, exist_ok=True)
 models = ["TrackRun2", "FinishContext", "FinishBatter", "FinishRunner", "FinishBoth"]
 metrics = pd.read_csv(d / "metrics.csv")
 print(d.name)
@@ -62,7 +82,7 @@ for _, row in sub.iterrows():
     f = prices[prices.year.eq(int(row.year))]
     for filtered in [False, True]:
         x = f[f.payout.le(1)] if filtered else f
-        bets, w = settle(x, x[row.model], 1 - x[row.model], row.edge, row.cap, 0.25, 1000)
+        bets, w = settle(x, x[row.model], 1 - x[row.model], row.edge, row.cap, 0.25, initial)
         if not filtered:
             if not np.isclose(row.final, w.iloc[-1]):
                 raise ValueError("Settlement does not match the saved ledger")
@@ -73,7 +93,7 @@ for _, row in sub.iterrows():
                 edge=row.edge,
                 cap=row.cap,
                 filtered=filtered,
-                **describe(bets, w, 1000),
+                **describe(bets, w, initial),
             )
         )
 s = pd.DataFrame(sensitivity)
@@ -96,15 +116,7 @@ for edge in (0.1, 0.15):
             "dropped",
             len(masks[parent] - masks[m]),
         )
-sims = []
-for k in range(4):
-    for folder in [
-        completed(root, f"RunnerFinish{k}"),
-        completed(root, f"BatterStudy{k}"),
-        finish_parent(root, k),
-    ]:
-        sims.append(pd.read_csv(folder / "simulated.csv").assign(stream=k))
-sim = pd.concat(sims)
+sim = pd.read_csv(d / "stream_structure.csv")
 stats = ["starts", "attempts", "scores", "fallback", "runs"]
 detail = sim.groupby(["model", "year", "inning", "outs"])[stats].sum() / 4
 detail.to_csv(target / "structural.csv")
