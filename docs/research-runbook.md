@@ -148,3 +148,5 @@ Continue with [empty-base reach and batting rotation](studies/reach-rotation.md)
 Then run [fourth-inning termination and OpenOrder](studies/fourth-order.md) to test regulation exposure on TrackRun2.
 
 Next, compare [first-inning sequences, regular skips and joker usage](studies/inning-policy.md) on FourthOpen.
+
+Then [audit remaining jokers and test call and slot decisions by appearance](studies/joker-remaining.md).
