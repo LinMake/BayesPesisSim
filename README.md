@@ -40,6 +40,7 @@ and [reproduction instructions](docs/runner-runbook.md).
 After step 05, run `scripts/08_audit_history.py` and `scripts/09_validate_research.py` with the same interpreter. They write new snapshots under outputs/research. Step 09 can reuse the optional local prices and completed step 06 checkpoints.
 
 - [Research plan and experiment sequence](docs/research-plan.md)
+- [Conditional scoring versus TrackRun2, issue #30](docs/studies/finish-study.md)
 - [Audit and validation runbook](docs/research-runbook.md)
 - [Historical archive findings](docs/studies/archive.md)
 - [Frozen baseline results](docs/studies/H00.md)
