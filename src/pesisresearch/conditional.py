@@ -206,6 +206,53 @@ def identity_uniform(key, counter):
 
 
 @njit(cache=True)
+def finish_draw(item, cdf, skill, shares, q, label_u, flip_u, dest_u):
+    """Couple a new success probability to an already accepted TrackRun2 item.
+
+    shares[item] gives the posterior failure and success shares. The ability
+    tilt and Reach multiplier cancel within an item. They still matter when
+    drawing another destination conditional on its class. Negative q audits
+    the control. Return item, attempted, scored, missing-support fallback.
+    """
+    failure, success = shares[item, 0], shares[item, 1]
+    if label_u >= failure + success:
+        return item, 0, 0, 0
+    scored = int(label_u >= failure)
+    if q < 0:
+        return item, 1, scored, 0
+
+    # Integrate only on confirmed attempts. No per-draw array allocation.
+    f = s = previous = 0.0
+    for i in range(125):
+        mass = (cdf[i] - previous) * skill[i]
+        previous = cdf[i]
+        f += mass * shares[i, 0]
+        s += mass * shares[i, 1]
+    if f <= 0 or s <= 0:
+        return item, 1, scored, 1
+    parent = s / (f + s)
+    # Flip only enough outcomes to move the accepted success rate to q.
+    if scored:
+        if q >= parent or flip_u >= (parent - q) / parent:
+            return item, 1, scored, 0
+    elif q <= parent or parent >= 1 or flip_u >= (q - parent) / (1 - parent):
+        return item, 1, scored, 0
+    target = 1 - scored
+    threshold = dest_u * (s if target else f)
+    previous = cumulative = 0.0
+    last = item
+    for i in range(125):
+        mass = (cdf[i] - previous) * skill[i] * shares[i, target]
+        previous = cdf[i]
+        if mass > 0:
+            last = i
+            cumulative += mass
+            if cumulative > threshold:
+                break
+    return last, 1, target, 0
+
+
+@njit(cache=True)
 def track_owners(index, sources, cdf, state, item, slot, owners, result, key, counter):
     """Sample one joint assignment for an accepted (state, item), else use next_owners.
 
@@ -352,7 +399,10 @@ def turn(
     inning_policy=None,
     clock=0,
     late=None,
+    finish=None,
 ):
+    if finish is not None and (totals.shape[1] < 140 or skill is None or tracking is None):
+        raise ValueError("Conditional scoring needs tracked audit counters")
     intercept, slope, confirmed, rate = extra
     state = 0
     used = 0
@@ -541,6 +591,24 @@ def turn(
                     item = first_draw(extra, r, j, state // 8, q, u, chance)
                 else:
                     item = np.searchsorted(base[r, j, state], u, side="right")
+        if finish is not None and skill is not None and inning < 4 and state % 8 == 4:
+            # Only regulation. 0..149 are reserved for identity draws. The
+            # three disjoint counter ranges leave the engine stream untouched.
+            o = state // 8
+            old = item
+            item, tried, scored, fallback = finish_draw(
+                old, base[r, j, state], skill[slot, state], finish[0][r, o],
+                finish[1][slot, o], identity_uniform(key, 150 + appearance),
+                identity_uniform(key, 300 + appearance), identity_uniform(key, 450 + appearance),
+            )
+            cell = 3 * inning + o
+            totals[cell, 133] += 1
+            totals[cell, 134] += tried
+            totals[cell, 135] += scored
+            totals[cell, 136] += item != old
+            totals[cell, 137] += fallback
+            totals[cell, 138] += item // 25
+            totals[cell, 139] += item % 25 == 24
         if pressure is not None and inning < 4:
             # Include the current batter. Skips have already consumed slots.
             left = remaining + 4 - (used & 1) - ((used >> 1) & 1) - ((used >> 2) & 1)
@@ -770,6 +838,7 @@ def games(
     skip_decided=False,
     inning_policy=None,
     late=None,
+    finish=None,
 ):
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation.
 
@@ -812,6 +881,21 @@ def games(
         if rule != 6 or width != 1983:
             raise ValueError("Late pressure needs the repeated pair clock")
         width += 9
+    if finish is not None:
+        if (width != 133 or matchups is None or rule != 0 or target != 4 or attempt
+                or probs.shape[3] != 6 or not paired):
+            raise ValueError("Conditional scoring requires paired TrackRun2")
+        if np.any(probs[:, :, :, 3:] != -1) or np.any(matchups[:, :, 2] != 0):
+            raise ValueError("Conflicting third-base intervention")
+        shares, rates = finish
+        if shares.shape != (4, 3, 125, 2) or rates.shape != (12, 3):
+            raise ValueError("Invalid conditional scoring grid")
+        if (not np.isfinite(shares).all() or np.any(shares < 0)
+                or np.any(shares[:, :, :, 0] + shares[:, :, :, 1] > 1 + 1e-12)
+                or not np.isfinite(rates).all() or np.any(rates > 1)
+                or np.any((rates < 0) & (rates != -1))):
+            raise ValueError("Invalid conditional scoring probabilities")
+        width = 140
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
@@ -884,6 +968,7 @@ def games(
                                 inning_policy,
                                 rule if rule >= 4 else 0,
                                 late,
+                                finish,
                             )
                             if side:
                                 j = cursor
