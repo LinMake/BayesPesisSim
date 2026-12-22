@@ -1,0 +1,46 @@
+# [02/09] Isolate odd versus even run effects on scoring decisions
+
+**GitHub-only implementation assignment.** Commit directly to `agent/02-scoring-parity`. This is a draft with a work order only. Leave it open for historical validation.
+
+**Owned files**
+- `src/pesisresearch/scoring_parity.py`
+- `tests/test_scoring_parity.py`
+- `docs/work-orders/02-scoring-parity.md`
+
+## Objective and boundary
+
+Estimate the incremental effect of a possible two-run extension on attempt timing. Hold conditional success and player strengths fixed. Read order_clock.replay, conditional.after_pair, late_order.history and turns.adjust. Use injected attempt forecasts from the normalized contract. No imports from task 01.
+
+## Required API
+
+- prior_runs(appearances) -> integer vector in original order. Require unique A and nonnegative integer runs on one row per appearance. Sort on A, reset on each half, verify contiguous appearance numbers from 1, compute cumulative runs excluding current. Compute before filtering for third-base situations. Do not join multiple origins into duplicate turns. At prediction use supplied simulated prior only.
+- fit(history, cutoff_year) -> offsets and support. Require D, year, prior, left, attempt_y and baseline_p. Training probabilities are supplied chronological parent estimates, never fitted by this module. For each of left=1,2,3,4+ fit a single log-odds contrast beta by penalized Bernoulli likelihood with offset logit(baseline_p), x=+0.5 odd, -0.5 even, beta ~ Normal(0,0.5²). Require both parities or use beta=0. Track support by parity, convergence and curvature. Use stable logaddexp/expit. Avoid a free intercept that would recalibrate the baseline.
+- predict(model, query, baseline, enabled=False) -> float64 vector using baseline and x*beta. Preserve exact 0/1 endpoints. Training requires finite strictly interior offsets. No change to pair resets or slot consumption. Fit uses actual binary decisions only, excluding unresolved rows upstream.
+
+## Acceptance examples
+
+A half with runs [0,1,0,2,1] gives prior [0,0,1,1,3]. Next half starts at zero. A four-run play has even parity afterward. Shuffling full rows preserves reconstructed values by A. Mutating a current outcome cannot affect its own prior. With identical baseline .4, ten odd successes and ten even failures, odd > .4 > even. Mirrored data reverse the sign. Balanced labels yield zero. Test one-parity fallback, missing turns, repeated D and no change outside a supported band. Provide training and unlabeled inference examples.
+
+## Working agreement for the GitHub-only implementer
+
+This draft starts with a specification. Implement on **this PR's head branch** and push commits to it. Do not merge or open a replacement. Branches 01–09 start independently at the same main commit. No sibling imports or assumptions that another PR has landed. Use the specified API, inject synthetic upstream outputs, and include a runnable example in this file. Keep edits within the listed files. If a shared interface must change, explain the proposed change on this PR and pause only the affected part.
+
+Read docs/studies/late-order.md and docs/studies/order-clock.md. Source under src/pesisresearch is authoritative for existing interfaces. No private inputs, config/local.yaml, trained snapshots, odds, network calls or machine-specific paths. Do not invent historical results, change production defaults, or commit generated outputs. Preserve the baseline RNG stream. Avoid import-time work. Use existing requirements, Python 3.10, pathlib, NumPy/pandas/SciPy and unittest. No global pandas or RNG settings. Keep the public functions documented, deterministic and free of input mutation.
+
+### Shared contract for this series
+
+Implement only fields relevant to this task. These are **new adapter contracts**, not claims that one file already contains all fields. A is the ordered appearance key (game_id, period, inning, turn, appearance). D is A plus origin. IDs are positive integers or explicitly missing. year is the match season. Regulation period 0–1, inning 0–3, appearance starts at 1 per half, batting slot 1–12, outs 0–2, s = 8*outs + mask. Begin with a lone runner on third (origin=3, mask=4). left counts eligible batters including the current batter after skips, 1–12. prior counts runs in this half strictly before the appearance. Pre-turn ID fields are batter, runner, pitcher and opp (defending team). Never confuse slot with player ID. Restrict estimates to past seasons, use projected identities and simulated state at inference. Missing identities back off explicitly. No use of eventual outcomes, runs on this turn, ending labels, final lineup changes or prices as predictors.
+
+For supervised fits filter year < cutoff_year before learning any vocabulary, normalization, support or priors. Do not mutate, reorder or expand queries. Never use a DataFrame index as an event key. Reject duplicate training D and inconsistent encodings. Predict on unlabeled queries. Show that appending contradictory future labels to history cannot change earlier estimates. Fit and predict inactive paths must preserve supplied baseline values exactly. Distinguish invalid inputs from valid sparse fallbacks. Report sample and exclusion counts. Include tiny constructed positive, negative, sparse and malformed cases. No dependency on an unavailable integration run.
+
+### Handoff
+
+- [ ] Commit implementation, focused synthetic tests and a usage example. Run the focused tests and python -m unittest discover -s tests with src on PYTHONPATH. Report exact commands, versions and pass/fail/skip counts. If blocked by dependencies, state the precise failure.
+- [ ] Post a PR comment with changed files, public signatures, example input/output, edge cases, unresolved assumptions and the exact local integration hook. Keep this PR open for review. No claims of model improvement from synthetic fixtures.
+- [ ] Maintainer owns private replay mapping, simulator wiring, byte-for-byte inactive parity, rolling 2023–26 Miesten Superpesis evaluation, independent streams, structural checks, date-paired log loss/Brier plus AUC, ECE and accuracy, and the 2025–26 bankroll grid. Each feature will be switched on separately. No historical run required from this agent.
+
+Focused command with src on PYTHONPATH
+
+```text
+python -m unittest discover -s tests -p test_scoring_parity.py
+```
