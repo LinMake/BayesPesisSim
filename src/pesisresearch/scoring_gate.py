@@ -20,13 +20,16 @@ The attempt model is fitted on seasons strictly before `cutoff_year`:
   outs    = (attempts_o + 20 * global) / (n_o + 20)
   role    = (attempts_or + 40 * outs) / (n_or + 40),   role = (slot - 1) // 3
 An unseen cell equals its parent. The fit reports `positives` (attempts), `negatives` (holds)
-and a `status`: "supported" only when the training seasons hold both classes; otherwise
+and a `status`: "supported" only when the in-scope training seasons hold both classes; otherwise
 "no_training", "no_holds" or "no_attempts". predict() returns the supplied baseline unchanged for
 any status other than "supported", so a one-class history (for example a replay export whose
 non-attempt holds are nearly all unclassified) never yields a near-certain attempt forecast.
 Unknown attempts, pickoffs and unresolved rows keep their own audit reasons and are never
-converted into holds to create support. The confirmed success labels (success_y) in classify()
-output do not depend on the fit and stay available whatever its status.
+converted into holds to create support. Both fit() and predict() also guard explicit context
+(origin, mask, s, period, inning when present): out-of-scope training rows are excluded from
+support, and out-of-scope query rows keep their baseline. The confirmed success labels
+(success_y) in classify() output do not depend on the fit and stay available whatever its
+status.
 
 `redistribute` turns P(attempt | attempt or hold) and P(success | attempt) into four masses
 (other, hold, failure, success) that keep the supplied `other` mass. The "other" category is
@@ -226,6 +229,34 @@ def _context(frame, what):
     return outs.astype(int), ((slot.astype(int) - 1) // 3)
 
 
+SCOPE = ["origin", "mask", "s", "period", "inning"]
+
+
+def _in_scope(frame, outs):
+    """True where every explicit context column present in `frame` is a supported lone-third state.
+
+    origin must be 3, mask 4, s = 8 * outs + 4, period 0-1 and inning 0-3. Absent columns are
+    not checked (a minimal outs/slot query stays valid); a missing value is out of scope.
+    Non-numeric values raise ValueError.
+    """
+    ok = np.ones(len(frame), bool)
+    for c in SCOPE:
+        if c not in frame.columns:
+            continue
+        v = _number(frame[c], c)
+        if c == "origin":
+            ok &= v == ORIGIN
+        elif c == "mask":
+            ok &= v == MASK
+        elif c == "s":
+            ok &= v == 8 * outs + MASK
+        elif c == "period":
+            ok &= np.isin(v, [0, 1])
+        else:
+            ok &= np.isin(v, [0, 1, 2, 3])
+    return ok
+
+
 def _cutoff(cutoff_year):
     """The cutoff as an int; booleans, non-numbers and non-integral values are invalid."""
     ok = isinstance(cutoff_year, (int, np.integer, float, np.floating)) and not isinstance(
@@ -241,7 +272,10 @@ def fit(history, cutoff_year):
     Rows of cutoff_year and later are dropped before any validation, support or prior, so
     future labels cannot change the model. Raises ValueError on a non-integral cutoff_year,
     missing columns, a missing or non-integer year, duplicate training D keys, attempt_y outside
-    {0, 1} or invalid outs/slot. Returns a dict with the global Jeffreys mean, pooled `outs` (3,)
+    {0, 1} or invalid outs/slot. Training rows whose explicit context (origin, mask, s, period,
+    inning, whichever columns are present) is outside the lone-third regulation scope are
+    excluded before support and counted in `out_of_scope` (and in `excluded`, which also counts
+    rows at or after the cutoff). Returns a dict with the global Jeffreys mean, pooled `outs` (3,)
     and `role` (3, 4) arrays, `support` (n and attempts per outs x role cell), sample counts,
     `positives` and `negatives` (training attempts and holds) and `status`: "supported" when both
     classes are present, else "no_training", "no_holds" or "no_attempts". `supported` is True
@@ -261,7 +295,11 @@ def fit(history, cutoff_year):
     if not np.isin(y, [0, 1]).all():
         raise ValueError("attempt_y must be 0 or 1")
     outs, role = _context(train, "history")
-    n = len(train)
+    # Labeled rows outside the lone-third regulation scope never count toward support.
+    scope = _in_scope(train, outs)
+    out_of_scope = int((~scope).sum())
+    y, outs, role = y[scope], outs[scope], role[scope]
+    n = len(y)
     hits = float(y.sum())
     base = (hits + 0.5) / (n + 1)
     n_o = np.bincount(outs, minlength=3).astype(float)
@@ -287,8 +325,8 @@ def fit(history, cutoff_year):
     else:
         status = "supported"
     return dict(cutoff_year=cutoff_year, n=n, attempts=positives, excluded=len(history) - n,
-                positives=positives, negatives=negatives, status=status,
-                supported=status == "supported", global_p=base, outs=p_o, role=p_r,
+                out_of_scope=out_of_scope, positives=positives, negatives=negatives,
+                status=status, supported=status == "supported", global_p=base, outs=p_o, role=p_r,
                 support=support)
 
 
@@ -297,9 +335,12 @@ def predict(model, query, baseline, enabled=False):
 
     With enabled=False, or a model whose status is not "supported" (no training rows, or no
     attempts or no holds before the cutoff), the baseline (scalar or one value per row) is
-    returned unchanged. Otherwise outs and slot select the pooled (outs, role) cell.
-    Labels in the query are ignored; the query is not modified. With enabled=True invalid
-    outs/slot raise, including on the fallback path.
+    returned unchanged. Otherwise outs and slot select the pooled (outs, role) cell. A row
+    whose explicit context (origin, mask, s, period, inning, whichever columns are present) is
+    outside the lone-third regulation scope, or missing, keeps its own baseline value, so a
+    mixed batch moves only the supported rows. Labels in the query are ignored; the query is
+    not modified. With enabled=True invalid outs/slot and non-numeric context raise, including
+    on the fallback path.
     """
     base = np.asarray(baseline, dtype=np.float64)
     if base.ndim == 0:
@@ -313,9 +354,11 @@ def predict(model, query, baseline, enabled=False):
     # An enabled call validates the query even when the model falls back, so an invalid query
     # is never mistaken for a valid sparse fallback.
     outs, role = _context(query, "query")
+    scope = _in_scope(query, outs)
     if not model["supported"]:
         return base
-    return model["role"][outs, role].astype(np.float64)
+    base[scope] = model["role"][outs[scope], role[scope]]
+    return base
 
 
 def redistribute(attempt_p, success_p, other_p):

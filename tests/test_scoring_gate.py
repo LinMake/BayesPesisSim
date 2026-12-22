@@ -395,6 +395,105 @@ class FitTests(unittest.TestCase):
         np.testing.assert_array_equal(p, r[::-1])
 
 
+def owner_fixture():
+    """The owner's review-round-3 reproduction: normalized labels on one fully specified row."""
+    x = pd.DataFrame([dict(
+        game_id=1, period=0, inning=0, turn=0, appearance=1, origin=3, year=2024, outs=0,
+        slot=1, mask=4, s=4, isolated=True, linked=True, usable=True, quarantined=False,
+        unaligned=False, evidence="none", batter=101, state_batter=101, runner=202, opp=401,
+        pitcher=301, attempt="confirmed", resolution="score", attempt_y=1, success_y=1,
+        baseline_p=.5, prior=1, left=2)])
+    q = pd.concat([x, x.assign(appearance=2, attempt_y=0, success_y=np.nan, prior=0)],
+                  ignore_index=True)
+    return x, q
+
+
+class ContextGuardTests(unittest.TestCase):
+    """Explicit origin/mask/s/period/inning are guarded at fit and prediction time."""
+
+    def test_owner_mixed_batch(self):
+        x, q = owner_fixture()
+        m = fit(q, 2025)
+        self.assertEqual((m["status"], m["out_of_scope"]), ("supported", 0))
+        test = pd.concat([x, x.assign(origin=1, mask=1, s=1), x.assign(period=2),
+                          x.assign(inning=4)], ignore_index=True)
+        before = test.copy()
+        out = predict(m, test, np.full(4, .4), True)
+        self.assertEqual(out[0], 0.5)
+        np.testing.assert_array_equal(out[1:], [0.4, 0.4, 0.4])
+        pd.testing.assert_frame_equal(test, before)
+        # Each out-of-scope row is guarded on its own, at any batch position.
+        for i in (1, 2, 3):
+            with self.subTest(row=i):
+                np.testing.assert_array_equal(
+                    predict(m, test.iloc[[i]], 0.4, True), [0.4])
+                np.testing.assert_array_equal(
+                    predict(m, test.iloc[[i, 0]], 0.4, True), [0.4, 0.5])
+
+    def test_fit_excludes_out_of_scope_history(self):
+        _, q = owner_fixture()
+        cases = {
+            "origin_mask_s": q.assign(origin=1, mask=1, s=1),
+            "period": q.assign(period=2),
+            "inning": q.assign(inning=4),
+            "mask_only": q.assign(mask=6),
+            "s_only": q.assign(s=12),
+            "missing_mask": q.assign(mask=np.nan),
+        }
+        for name, h in cases.items():
+            with self.subTest(name):
+                m = fit(h, 2025)
+                self.assertEqual((m["status"], m["supported"]), ("no_training", False))
+                self.assertEqual((m["n"], m["out_of_scope"], m["excluded"]), (0, 2, 2))
+                np.testing.assert_array_equal(
+                    predict(m, q, np.full(2, .4), True), [0.4, 0.4])
+        # One out-of-scope hold leaves a one-class history: the baseline is kept.
+        m = fit(pd.concat([q.iloc[[0]], q.iloc[[1]].assign(inning=5)], ignore_index=True), 2025)
+        self.assertEqual((m["status"], m["positives"], m["negatives"], m["out_of_scope"]),
+                         ("no_holds", 1, 0, 1))
+        # Rows at or after the cutoff are dropped before the guard and not counted in it.
+        late = q.assign(year=2025, period=2)
+        m = fit(pd.concat([q, late.assign(game_id=2)], ignore_index=True), 2025)
+        self.assertEqual((m["status"], m["out_of_scope"], m["excluded"]), ("supported", 0, 2))
+
+    def test_minimal_query_and_history_still_work(self):
+        _, q = owner_fixture()
+        m = fit(q, 2025)
+        minimal = pd.DataFrame(dict(outs=[0, 2], slot=[1, 12]))
+        np.testing.assert_array_equal(predict(m, minimal, 0.4, True), [0.5, 0.5])
+        # A classify()-shaped history (s present, mask absent) and the D-only history fit.
+        self.assertEqual(fit(q.drop(columns="mask"), 2025)["status"], "supported")
+        self.assertEqual(fit(q.drop(columns=["mask", "s"]), 2025)["status"], "supported")
+        h = history([(2022, 0, 1, 1), (2022, 1, 1, 0)])
+        self.assertEqual(fit(h, 2024)["out_of_scope"], 0)
+
+    def test_query_context_values(self):
+        _, q = owner_fixture()
+        m = fit(q, 2025)
+        base = 0.4
+        row = q.iloc[[0]].drop(columns=["attempt_y", "success_y"])
+        cases = {
+            "valid_outs_1": (row.assign(outs=1, s=12), 0.5),
+            "period_1": (row.assign(period=1), 0.5),
+            "inning_3": (row.assign(inning=3), 0.5),
+            "s_mismatch": (row.assign(outs=1), base),         # s=4 but outs=1 needs 12
+            "mask_only": (row.assign(mask=6, s=6), base),
+            "origin_2": (row.assign(origin=2), base),
+            "period_fraction": (row.assign(period=0.5), base),
+            "missing_origin": (row.assign(origin=np.nan), base),
+            "missing_inning": (row.assign(inning=pd.NA).astype({"inning": "Int64"}), base),
+        }
+        for name, (frame_, want) in cases.items():
+            with self.subTest(name):
+                np.testing.assert_array_equal(predict(m, frame_, base, True), [want])
+                # Disabled and unsupported paths return the baseline exactly.
+                np.testing.assert_array_equal(predict(m, frame_, base), [base])
+        with self.assertRaises(ValueError):
+            predict(m, row.assign(origin="third"), base, True)
+        with self.assertRaises(ValueError):
+            fit(q.assign(period="first"), 2025)
+
+
 class RedistributeTests(unittest.TestCase):
     def test_example(self):
         np.testing.assert_allclose(redistribute(.6, .25, .2), [[.2, .32, .36, .12]])

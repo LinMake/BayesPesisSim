@@ -121,3 +121,31 @@ Further validation: a supplied `runner` must be a positive whole number (`invali
 runner stays `actor_conflict`); nullable booleans with `pd.NA` give `missing_value`; and
 `cutoff_year` must be an integral season (2025 or 2025.0; 2024.5, NaN, booleans and strings
 raise ValueError).
+
+### Explicit context guard (review round 3)
+
+`fit` and `predict` both guard the explicit lone-third context whenever the columns are present:
+`origin` = 3, `mask` = 4, `s` = 8 * outs + 4, `period` 0–1 and `inning` 0–3 (a missing value is
+out of scope; a non-numeric one raises ValueError). Absent columns are not checked, so a minimal
+outs/slot query and a classify()-shaped history (no `mask`) keep working.
+
+- In `fit`, training rows (year < cutoff) outside that scope are excluded before support and
+  priors and counted in `out_of_scope` (also inside `excluded`). Labeled rows with, say,
+  `origin=1, mask=1, s=1` or `period=2` therefore no longer give a "supported" model; if
+  nothing in scope remains the status is `no_training`, or a one-class status.
+- In `predict(..., enabled=True)` an out-of-scope query row keeps its own baseline value, so a
+  mixed batch moves only the supported rows:
+
+```python
+import numpy as np, pandas as pd
+from pesisresearch.scoring_gate import fit, predict
+x = pd.DataFrame([dict(game_id=1, period=0, inning=0, turn=0, appearance=1, origin=3,
+                       year=2024, outs=0, slot=1, mask=4, s=4, attempt_y=1)])
+q = pd.concat([x, x.assign(appearance=2, attempt_y=0)], ignore_index=True)
+test = pd.concat([x, x.assign(origin=1, mask=1, s=1), x.assign(period=2), x.assign(inning=4)],
+                 ignore_index=True)
+print(predict(fit(q, 2025), test, np.full(4, .4), True))      # [0.5 0.4 0.4 0.4]
+print(fit(q.assign(origin=1, mask=1, s=1), 2025)["status"])   # no_training
+```
+
+Unknown attempts, pickoffs and unresolved rows remain excluded by `classify` as before.
