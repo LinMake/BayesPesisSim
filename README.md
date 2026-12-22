@@ -34,6 +34,10 @@ For example, run `.venv/Scripts/python scripts/07_predict_match.py 128925` after
 
 ## Research guide
 
+For [issue #30](https://github.com/LinMake/BayesPesisSim/issues/30), see the
+[lone-third tactical audit](docs/studies/tactical-holds.md) for the combined revision checks,
+evidence rules and private replay command.
+
 For the integrated runner studies, see the [historical validation](docs/studies/runner-validation.md)
 and [reproduction instructions](docs/runner-runbook.md).
 
