@@ -45,3 +45,85 @@ Focused command with src on PYTHONPATH
 ```text
 python -m unittest discover -s tests -p test_simulation_bench.py
 ```
+
+## Implementation and usage
+
+`src/pesisresearch/simulation_bench.py` imports `conditional.choose` and `conditional.turn` and
+never modifies them. The candidate `choose_candidate(intercept, slope, q, u)` is a branchless
+form of `choose`: it runs a fixed ceil(log2(n)) bisection steps (a constant seven for 125 bins),
+turns each branch into integer selects, and leaves the bounds unchanged once `left == right`. It
+therefore visits exactly the same probes, evaluates the same `u < intercept[mid] + q * slope[mid]`
+expression (no fastmath, no fused multiply-add, checked by a dedicated test) and returns the same
+index for every input, including flat segments, the final-bin clamp, NaN and rows that roundoff
+made slightly non-monotone. It stays experimental.
+
+Public functions:
+
+- `choose_candidate(intercept, slope, q, u) -> int` (njit), drop-in for `conditional.choose`.
+- `lookup(intercept, slope, q, u, rows=None, candidate=False, chunk=None) -> int64 array` runs
+  either kernel over `(rows, bins)` tables with `(n,)` `q`, `u` and optional row indices.
+- `synthetic_tables(seed, rows=3132, bins=125, sparsity=0.6) -> (intercept, slope, confirmed)`,
+  `synthetic_queries(seed, size, rows, pattern="scattered"|"repeated", hot=12) -> (rows, q, u)`,
+  `edge_cases(bins=125)`, `turn_fixture(seed)` and `turn_batch(count, seed, base, joker, skip,
+  theta, extra, probs, totals) -> (runs, cursor_sum)` (njit) build deterministic synthetic inputs.
+- `correctness_checks(seed, size=20000) -> dict`, `run(seed=42, repeats=7, size=100000,
+  turns=None, smoke=False) -> dict` and `main(argv=None)`.
+
+Runnable example, from the repository root:
+
+```bash
+PYTHONPATH=src python -m pesisresearch.simulation_bench --smoke
+PYTHONPATH=src python -m pesisresearch.simulation_bench --seed 42 --repeats 7 --size 100000
+```
+
+```python
+import numpy as np
+from pesisresearch.conditional import choose
+from pesisresearch.simulation_bench import choose_candidate, lookup, synthetic_tables, synthetic_queries
+
+intercept, slope, _ = synthetic_tables(42, rows=8)
+rows, q, u = synthetic_queries(43, 5, 8, "repeated")
+print(lookup(intercept, slope, q, u, rows))                  # baseline indices, int64
+print(lookup(intercept, slope, q, u, rows, candidate=True))  # identical array
+cdf = np.zeros(125); cdf[-1] = 1.0                           # all mass at the last bin
+print(choose(cdf, np.zeros(125), 0.0, 0.0), choose_candidate(cdf, np.zeros(125), 0.0, 0.0))  # 124 124
+```
+
+The JSON contains versions, OS (no host name or paths), thread settings, the command, compile or
+cache-load seconds kept apart from steady-state timings, raw nanosecond timings with median and
+minimum, throughput, speed ratios, checksums, correctness checks and array memory costs. Inputs are
+generated before timing, both kernels get an untimed warm pass, baseline and candidate share the
+same compiled harness and alternate order each repeat, and every checksum is consumed and compared.
+
+Workloads: `repeated` reuses 12 hot table rows in runs of 1-8 lookups, as a match reuses the few
+(role, ability, outs) rows of its batters; `scattered` draws uniformly from the 3132 production-shape
+rows (6.3 MB of tables). The whole-turn benchmark plays synthetic regulation halves through the
+unchanged `conditional.turn` and counts first-base `choose` calls, so its saving is an Amdahl
+estimate, not a measurement.
+
+What the workload misses: lookups in the simulator are interleaved with `np.random` draws, joker,
+skip and counter logic; `partition_draw`, the overridden-rate branch of `first_draw` and
+`np.searchsorted` on the base CDF are untouched; the synthetic turn uses the plain `inning=4` path
+without pressure, skills, matchups, tracking, inning policy, clock, late rows, `games()` or
+`second.synchronized` threads; and synthetic tables differ from fitted ones in sparsity and hot rows.
+
+Observed results (noisy shared 4-core machine, see the PR comment): branchless selects help when
+the rows are cache-resident and hurt when they are not, because a branch predictor lets the CPU
+speculatively prefetch the next probe while a select must wait for each load. Whole-turn impact is
+about one percent or less because a synthetic half makes fewer than one first-base lookup. There is
+no speed threshold in tests.
+
+### Opt-in integration plan and rollback
+
+1. Copy `choose_candidate` (with `_probe`) into `conditional.py` as `choose_branchless` and add a
+   module constant `BRANCHLESS_CHOOSE = False`.
+2. At the two call sites, `first_draw` (`return choose(...)` when the attempt rate is not
+   overridden) and the pressure retry in `turn`, call
+   `choose_branchless(...) if BRANCHLESS_CHOOSE else choose(...)`. Numba freezes module globals at
+   compile time, so the off branch compiles to the current code.
+3. Rollback switch: set `BRANCHLESS_CHOOSE = False`. Editing `conditional.py` invalidates its
+   `cache=True` entries, so no stale compiled kernel survives.
+4. Promotion requires end-to-end fixed-seed validation by the maintainer: `games()` and
+   `second.synchronized` scores and audit slots must be byte-identical with the switch on and off
+   for every rule level, seed range and branch, followed by a whole-match throughput comparison on
+   real tables. The draw order and RNG stream are unchanged because the candidate draws nothing.
