@@ -56,7 +56,14 @@ REQUIRED = D + ["year", "attempt_y", "success_y", "baseline_p", FIELD]
 SLOTS = [str(i) for i in range(1, 13)]
 # Optional query context columns at inference: (column, eligible values, low, high). Rows outside
 # the fitted lone-third regulation scope keep the parent forecast exactly.
-CONTEXT = [("origin", [ORIGIN], 0, None), ("mask", [MASK], 0, 7), ("period", [0, 1], 0, None)]
+# s = 8 * outs + mask, so the lone-third states are 4, 12 and 20.
+CONTEXT = [
+    ("origin", [ORIGIN], 0, None),
+    ("mask", [MASK], 0, 7),
+    ("period", [0, 1], 0, None),
+    ("inning", [0, 1, 2, 3], 0, None),
+    ("s", [MASK, 8 + MASK, 16 + MASK], 0, 23),
+]
 COLUMNS = ["field", "entity_id", "n", "hits", "delta", "sd", "prior_sd"]
 # Exclusion counts, applied in this order so that every row is counted once.
 COUNTS = [
@@ -401,9 +408,10 @@ def predict(model, query, baseline, enabled=False):
     enabled, ``query[FIELD]`` must hold the announced or simulated batter (positive integer or
     missing); missing and unseen batters, zero effects and boundary baselines return the exact
     baseline. Optional context columns restrict the shift to the fitted scope: when ``origin``,
-    ``mask`` or ``period`` is supplied, rows with origin != 3, mask != 4, period outside the
-    regulation periods 0-1, or a missing value in a supplied context column return the exact
-    baseline. A batter-only query treats every row as a lone-third regulation attempt. Labels or other columns in ``query`` are ignored. Neither input is modified,
+    ``mask``, ``period``, ``inning`` or ``s`` is supplied, rows with origin != 3, mask != 4, period
+    outside the regulation periods 0-1, inning outside 0-3, s not in {4, 12, 20}, or a missing
+    value in a supplied context column return the exact baseline. An ``s`` that contradicts a
+    supplied ``mask`` or ``outs`` raises ValueError. A batter-only query treats every row as a lone-third regulation attempt. Labels or other columns in ``query`` are ignored. Neither input is modified,
     reordered or expanded.
     """
     if not isinstance(query, pd.DataFrame):
@@ -421,13 +429,28 @@ def predict(model, query, baseline, enabled=False):
 
 def _eligible(query):
     """Rows inside the fitted scope, judged only from the context columns that are supplied:
-    origin == 3, mask == 4 and regulation period 0-1. A missing context value is ineligible;
-    malformed values raise ValueError. With none of the columns every row is eligible."""
+    origin == 3, mask == 4, regulation period 0-1, inning 0-3 and s in {4, 12, 20}. A missing
+    context value is ineligible; malformed values raise ValueError, as does an ``s`` that
+    contradicts a supplied ``mask`` (s % 8) or ``outs`` (s // 8) on the same row. With none of
+    the columns every row is eligible."""
     keep = np.ones(len(query), bool)
+    seen = {}
     for name, value, low, high in CONTEXT:
         if name in query.columns:
             v, missing = _integers(query[name], name, allow_missing=True, low=low, high=high)
+            seen[name] = (v, missing)
             keep &= ~missing & np.isin(v, value)
+    if "s" in seen:
+        s, s_missing = seen["s"]
+        partners = [("mask", s % 8)]
+        if "outs" in query.columns:
+            seen["outs"] = _integers(query["outs"], "outs", allow_missing=True, low=0, high=2)
+            partners.append(("outs", s // 8))
+        for name, implied in partners:
+            if name in seen:
+                v, missing = seen[name]
+                if (~s_missing & ~missing & (v != implied)).any():
+                    raise ValueError(f"s contradicts {name} (s = 8 * outs + mask)")
     return keep
 
 

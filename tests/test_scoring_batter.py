@@ -357,9 +357,66 @@ class ContextScopeTests(unittest.TestCase):
 
     def test_malformed_context_rejected(self):
         for col, bad in [("origin", [2.5]), ("mask", ["4"]), ("mask", [8]), ("period", [True]),
-                         ("period", [-1])]:
+                         ("period", [-1]), ("inning", [-1]), ("inning", [1.5]), ("s", [24]),
+                         ("s", [-1]), ("s", ["12"])]:
             with self.assertRaises(ValueError, msg=(col, bad)):
                 self.predict(**{col: bad})
+
+    def test_inning_outside_fit_keeps_parent(self):
+        # Fit accepts innings 0-3 only, so an explicit inning 4 (or a missing inning) is outside
+        # the fitted scope.
+        p = self.predict(inning=pd.Series([0, 1, 2, 3, 4, 7, None], dtype=object))
+        np.testing.assert_array_equal(p, [self.shifted] * 4 + [0.5] * 3)
+
+    def test_state_index_scope(self):
+        # s = 8 * outs + mask: only lone-third states 4, 12 and 20 shift.
+        s = np.arange(24)
+        p = self.predict(s=s)
+        eligible = s % 8 == 4
+        np.testing.assert_array_equal(p[~eligible], 0.5)
+        np.testing.assert_array_equal(p[eligible], self.shifted)
+        self.assertEqual(self.predict(s=pd.Series([None], dtype=object))[0], 0.5)
+
+    def test_state_index_consistency(self):
+        # Consistent s, mask and outs are accepted; contradictions raise.
+        p = self.predict(s=[12, 9], mask=[4, 1], outs=[1, 1])
+        np.testing.assert_array_equal(p, [self.shifted, 0.5])
+        for extra in [dict(mask=[1]), dict(outs=[0]), dict(mask=[4], outs=[2])]:
+            with self.assertRaises(ValueError, msg=extra):
+                self.predict(s=[12], **extra)
+        # A missing partner value is not a contradiction; the row is just ineligible or unchecked.
+        p = self.predict(s=[12, 12], mask=pd.Series([None, 4], dtype=object))
+        np.testing.assert_array_equal(p, [0.5, self.shifted])
+
+    def test_owner_mixed_batch(self):
+        # Owner's synthetic follow-up fixture on 4e05216b: rows 2-4 (origin 1/mask 1/s 1,
+        # period 2, inning 4) previously returned .40740683 for the inning-4 row.
+        x = pd.DataFrame([dict(
+            game_id=1, period=0, inning=0, turn=0, appearance=1, origin=3, year=2024, outs=0,
+            slot=1, mask=4, s=4, isolated=True, linked=True, usable=True, quarantined=False,
+            unaligned=False, evidence="none", batter=101, state_batter=101, runner=202, opp=401,
+            pitcher=301, attempt="confirmed", resolution="score", attempt_y=1, success_y=1,
+            baseline_p=.5, prior=1, left=2)])
+        q = pd.concat([x, x.assign(appearance=2, attempt_y=0, success_y=np.nan, prior=0)],
+                      ignore_index=True)
+        test = pd.concat([x, x.assign(origin=1, mask=1, s=1), x.assign(period=2),
+                          x.assign(inning=4)], ignore_index=True)
+        model = sb.fit(q, 2025)
+        p = sb.predict(model, test, np.full(4, .4), True)
+        delta = sb.effects(model).set_index("entity_id").delta[101]
+        self.assertGreater(p[0], 0.4)
+        np.testing.assert_allclose(logit(p[0]) - logit(0.4), delta, atol=1e-12)
+        self.assertEqual(p[1], 0.4)
+        self.assertEqual(p[2], 0.4)
+        self.assertEqual(p[3], 0.4)
+
+    def test_minimal_queries_still_shift(self):
+        # Batter-only and partial-context queries keep working without inning, s or outs.
+        for extra in [{}, dict(origin=[3]), dict(mask=[4]), dict(period=[1]), dict(inning=[3]),
+                      dict(outs=[2])]:
+            q = pd.DataFrame(dict(batter=[101], **extra))
+            p = sb.predict(self.model, q, [0.5], enabled=True)
+            self.assertEqual(p[0], self.shifted, msg=extra)
 
 
 class MalformedTests(unittest.TestCase):
