@@ -50,3 +50,75 @@ Focused command with src on PYTHONPATH
 ```text
 python -m unittest discover -s tests -p test_scoring_runner.py
 ```
+
+## Implementation and usage
+
+`src/pesisresearch/scoring_runner.py` implements the shared interface for the runner field only:
+
+```text
+fit(history, cutoff_year, prior_sd=0.35, strict=True) -> dict
+effects(model) -> DataFrame[field, entity_id, n, hits, delta, sd, prior_sd]
+predict(model, query, baseline, enabled=False) -> float64 (rows,)
+owner_offsets(model, lineup_ids) -> float64 (games, 2, 13)
+```
+
+Helpers: `objective(delta, offset, y, index, prior_sd)` (penalized NLL and gradient, an
+independent check), `increments(model, ids)` (logit increments, zero for missing or unseen),
+`ids(values)` (exact int64 ID parsing), `screen(history, cutoff_year)` and `logit`.
+
+Hierarchical MAP with approximate uncertainty, not posterior sampling. With one field the
+objective separates by runner, so a vectorized Newton iteration solves each level and `sd` uses
+the exact (diagonal) penalized curvature. Training rows are `year < cutoff_year`, filtered
+before any check. The first failing exclusion per row is counted in `model["exclusions"]` in
+the order not_third_alone (origin != 3 or mask != 4), hold (attempt_y = 0), unknown_attempt,
+unknown_success, missing_runner, runner_mismatch (`runner_check` differs, or the runner equals
+the `batter`). Invalid inputs raise ValueError: missing columns, duplicate training D, a
+success label without a confirmed attempt, labels other than 0/1/missing, a kept baseline_p
+outside (0, 1), malformed or non-positive IDs, float32 IDs, non-integral years and a
+non-positive or non-finite prior_sd. No kept attempt is a valid fallback (`status`
+"no_history") whose predictions equal the baseline.
+
+Runnable example (from the worktree root):
+
+```text
+PYTHONPATH=src python - <<'PY'
+import numpy as np, pandas as pd
+from pesisresearch import scoring_runner as sr
+
+y = [1] * 9 + [0] + [1] + [0] * 9
+history = pd.DataFrame(dict(
+    game_id=1, period=0, inning=0, turn=np.arange(20) // 10, appearance=1 + np.arange(20) % 10,
+    origin=3, mask=4, year=2024, attempt_y=1.0, success_y=np.array(y, float),
+    baseline_p=0.5, runner=[301] * 10 + [302] * 10, batter=900,
+))
+model = sr.fit(history, cutoff_year=2025)
+print(sr.effects(model).round(6).to_string(index=False))
+query = pd.DataFrame(dict(runner=pd.array([301, 302, None, 777], dtype="Int64"), origin=3))
+base = np.array([0.5, 0.5, 0.5, 0.0])
+print(sr.predict(model, query, base))
+print(sr.predict(model, query, base, enabled=True).round(6))
+lineup = np.full((1, 2, 12), np.nan)
+lineup[0, 0, 2], lineup[0, 1, 11] = 301, 302
+offsets = sr.owner_offsets(model, lineup)
+owners = np.array([12, 12, 2])  # simulated third-alone state, runner from owner index 2
+print(offsets[0, 0, owners[2]], offsets[0, 1, 11], offsets[0, 0, 12])
+PY
+```
+
+Output:
+
+```text
+ field  entity_id  n  hits     delta       sd  prior_sd
+runner        301 10     9  0.376145 0.307483      0.35
+runner        302 10     1 -0.376145 0.307483      0.35
+[0.5 0.5 0.5 0. ]
+[0.592943 0.407057 0.5      0.      ]
+0.3761448759301198 -0.3761448759301198 0.0
+```
+
+Local integration hook (maintainer side, not wired here): fit per fold with
+`sr.fit(history, year)` on the adapter's lone-runner-on-third attempts with the parent's
+chronological `baseline_p`, then `offsets = sr.owner_offsets(model, self.ids)` alongside
+`joint_matches.table`. When the engine is in a third-alone state, add
+`offsets[game, side, owners[2]]` once to the logit of the parent scoring probability; owner 12
+and unknown runners add exactly zero, so the disabled path keeps the baseline bit for bit.
