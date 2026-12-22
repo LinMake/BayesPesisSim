@@ -45,3 +45,53 @@ Focused command with src on PYTHONPATH
 ```text
 python -m unittest discover -s tests -p test_scoring_gate.py
 ```
+
+## Usage (implemented in `src/pesisresearch/scoring_gate.py`)
+
+Runnable from the repository root with `PYTHONPATH=src python example.py`, where example.py is:
+
+```python
+import pandas as pd
+from pesisresearch.scoring_gate import classify, counts, fit, predict, redistribute
+
+def row(app, resolution, attempt, year=2024, outs=0, slot=2, **kw):
+    r = dict(game_id=1, period=0, inning=0, turn=0, appearance=app, origin=3, year=year,
+             outs=outs, s=8 * outs + 4, slot=slot, mask=4, isolated=True, linked=True,
+             usable=True, quarantined=False, unaligned=False, evidence="none",
+             batter=20 + app, state_batter=20 + app, attempt=attempt, resolution=resolution)
+    return {**r, **kw}
+
+linked = pd.DataFrame([
+    row(1, "score", "confirmed"), row(2, "wound", "confirmed"), row(3, "out", "confirmed"),
+    row(4, "hold", "non-attempt"), row(5, "out", "unknown"),   # pickoff
+    row(6, "unresolved", "unknown"), row(7, "score", "confirmed", batter=99),
+])
+classified, audit = classify(linked)
+print(audit.reason.tolist())
+print(classified[["appearance", "outs", "slot", "role", "attempt_y", "success_y"]])
+model = fit(classified, cutoff_year=2025)
+print(model["n"], model["attempts"], round(model["global_p"], 6))
+query = pd.DataFrame(dict(outs=[0, 2], slot=[2, 11]))
+a = predict(model, query, baseline=0.5, enabled=True)
+print(a.round(6), predict(model, query, baseline=0.5))
+print(redistribute(a, success_p=0.25, other_p=0.2).round(6))
+print(redistribute(0.6, 0.25, 0.2))
+```
+
+Output:
+
+```text
+['attempt', 'attempt', 'attempt', 'hold', 'unknown_attempt', 'unresolved', 'batter_mismatch']
+   appearance  outs  slot  role  attempt_y  success_y
+0           1     0     2     0          1        1.0
+1           2     0     2     0          1        0.0
+2           3     0     2     0          1        0.0
+3           4     0     2     0          0       <NA>
+4 3 0.7
+[0.712121 0.7     ] [0.5 0.5]
+[[0.2      0.230303 0.427273 0.142424]
+ [0.2      0.24     0.42     0.14    ]]
+[[0.2  0.32 0.36 0.12]]
+```
+
+The pickoff (unknown attempt), the unresolved movement and the mismatched batter stay outside both fits. Four training rows give three attempts and one success. The all-outs-0 history leaves outs 2 unseen, so its prediction falls back to the global Jeffreys mean 0.7. `predict` without `enabled=True` returns the baseline unchanged. Audit reasons, in check order, are listed in `scoring_gate.REASONS`; kept rows read `attempt` or `hold`. `counts(audit)` gives sample and exclusion counts by year and reason.
