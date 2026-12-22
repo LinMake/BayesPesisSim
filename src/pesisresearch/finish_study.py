@@ -1,4 +1,4 @@
-"""Issue #30, M0 versus M1. Offline conditional scoring on the frozen TrackRun2 engine."""
+"""Issue #30, TrackRun2 and opt-in scoring arms. Offline conditional scoring on the frozen TrackRun2 engine."""
 
 from argparse import ArgumentParser
 from unittest.mock import patch
@@ -10,10 +10,12 @@ from bayespesissim.config import MODEL, OUTPUT, REPLAY, matches
 from bayespesissim.rules.periods import CONTINUATIONS
 from bayespesissim.simulation import batting_roles as engine
 
-from . import scoring_finish as finish
+from . import scoring_finish as finish, scoring_batter as batter
+from . import scoring_runner as runner
 from .archive import completed
 from .bankroll import evaluate_bankroll
 from .common import Snapshot
+from .comparison_inputs import manifest, parent as archived_parent
 from .conditional import credit_tables
 from .hitter import factors
 from .horizon import groups, load_baseline, structure
@@ -275,7 +277,49 @@ def verify_control(result, path):
         raise ValueError("TrackRun2 failed archived control check")
 
 
-def simulate(year, fixtures, stream, tracker, inputs, extra, weights, shares, rates):
+BATTER = "FinishBatter"
+
+
+def batter_grid(past, year, ids, rates):
+    """Fit one residual against chronological M1 offsets. Cold-start 2021 at 0.5."""
+    train = past.loc[past.status.eq("confirmed") & past.year.lt(year)].copy()
+    train["baseline_p"] = 0.5
+    for season in sorted(train.year.unique()):
+        if season == 2021:
+            continue
+        prior = fold(past, season)[1]
+        rows = train.loc[train.year.eq(season)]
+        train.loc[rows.index, "baseline_p"] = prior[rows.slot.to_numpy(int)-1, rows.outs.to_numpy(int)]
+    model = batter.fit(train, year)
+    delta = batter.increments(model, ids)
+    return np.ascontiguousarray(batter.shift(rates, delta[..., None])), model
+
+
+RUNNER = "FinishRunner"
+BOTH = "FinishBoth"
+
+
+def runner_models(past, year):
+    """Fit #25 twice, with rolling M1 and M2 offsets respectively."""
+    train = past.loc[past.status.eq("confirmed") & past.year.lt(year)].copy()
+    train["baseline_p"] = 0.5
+    with_batter = train.baseline_p.copy()
+    for season in sorted(train.year.unique()):
+        if season == 2021:
+            continue
+        rows = train.loc[train.year.eq(season)]
+        rates = fold(past, season)[1]
+        base = rates[rows.slot.to_numpy(int)-1, rows.outs.to_numpy(int)]
+        train.loc[rows.index, "baseline_p"] = base
+        # The batter fit itself only sees rows earlier than this historical season.
+        bat = batter.fit(train, int(season))
+        with_batter.loc[rows.index] = batter.shift(base, batter.increments(bat, rows.batter.to_numpy()))
+    return {RUNNER: runner.fit(train, year),
+            BOTH: runner.fit(train.assign(baseline_p=with_batter), year)}
+
+
+def simulate(year, fixtures, stream, tracker, inputs, extra, weights, shares, rates,
+             batter_rates=None, runner_odds=None):
     """Use TrackRun2's original lineups, HB3 on first, skills, Run2 tilt and identity stream."""
     choices = tracker.tables["Player"].cumsum(-1).reshape(-1, 2, 192, 9, 3)
     skills = factors(
@@ -304,6 +348,8 @@ def simulate(year, fixtures, stream, tracker, inputs, extra, weights, shares, ra
             matchups=tracker.tilt("Run2"),
             tracking=tracker.lookup(year),
             finish=(shares, rates),
+            batter_rates=batter_rates,
+            runner_odds=runner_odds,
         )
         np.testing.assert_allclose(slots[..., 33:57].sum((2, 3)), scores[:, 1:3])
         np.testing.assert_allclose(slots[..., 133].sum(2), slots[..., 120].sum(2))
@@ -318,9 +364,30 @@ def simulate(year, fixtures, stream, tracker, inputs, extra, weights, shares, ra
     return result, pd.DataFrame(counters[0], columns=COUNTERS)
 
 
-def match_report(out, d, folds, stream, enabled):
+def finish_parent(root, stream):
+    """Select the latest completed M1 run, ignoring event-only and control-only runs."""
+    for folder in sorted(root.glob(f"FinishStudy{stream}_*"), reverse=True):
+        if all((folder / name).is_file() for name in
+               ("manifest.json", "forecasts.csv", "2026_FinishContext.csv")):
+            return folder
+    raise ValueError(f"Run --matches --enable-success --stream {stream} first")
+
+
+def match_report(out, d, folds, stream, enabled, m2=False, m3=False):
     """Reproduce the archived control for each fold before allowing its challenger."""
     models = [CONTROL, SUCCESS] if enabled else [CONTROL]
+    if m2:
+        if not enabled:
+            raise ValueError("Batter requires M1")
+        models.append(BATTER)
+        if not m3:
+            parents = finish_parent(ROOT, stream)
+    if m3:
+        if not m2:
+            raise ValueError("Runner comparison needs M1 and M2")
+        models.extend([RUNNER, BOTH])
+        batter_archive = completed(ROOT, f"BatterStudy{stream}")
+        parents = archived_parent(ROOT, manifest(batter_archive), f"FinishStudy{stream}", SUCCESS)
     cfg = out.config["research"]
     cfg.update(
         reference=CONTROL,
@@ -358,7 +425,33 @@ def match_report(out, d, folds, stream, enabled):
         p = first_p[q.year.eq(year).to_numpy()].reshape(-1, 2, 12, 3)
         weights = np.concatenate([p, np.full_like(p, -1.0)], axis=-1)
         tracker.prepare(year)
-        for name in models:
+        if m2:
+            if not fixtures.index.equals(pd.Index(tracker.order[year])):
+                raise ValueError("Lineup order mismatch")
+            grid, model = batter_grid(past, year, tracker.ids, rates)
+            out.write(f"batter_effects_{year}", batter.effects(model))
+            for parent in ([CONTROL, SUCCESS, BATTER] if m3 else [CONTROL, SUCCESS]):
+                path = out.source((batter_archive if parent == BATTER else parents) / f"{year}_{parent}.csv")
+                saved = pd.read_csv(path, index_col="game_id", float_precision="round_trip")
+                if not saved.index.equals(fixtures.index):
+                    raise ValueError("Parent fixtures changed")
+                if parent == CONTROL:
+                    verify_control(saved, out.source(archive / f"{year}_{CONTROL}.csv"))
+                g.loc[fixtures.index, parent] = saved.prob
+        if m3:
+            fitted = runner_models(past, int(year))
+            for arm, fit in fitted.items():
+                out.write(f"{arm}_effects_{year}", runner.effects(fit))
+        arms = [RUNNER, BOTH] if m3 else ([BATTER] if m2 else models)
+        for name in arms:
+            options = {}
+            if m2:
+                options["batter_rates"] = grid if name != RUNNER else np.broadcast_to(
+                    rates, grid.shape).copy()
+            if m3:
+                delta = runner.owner_offsets(fitted[name], tracker.ids)
+                options["runner_odds"] = np.exp(-delta)
+
             result, counters = simulate(
                 year,
                 fixtures,
@@ -368,7 +461,8 @@ def match_report(out, d, folds, stream, enabled):
                 extra,
                 weights,
                 shares,
-                rates if name == SUCCESS else np.full_like(rates, -1),
+                rates if name != CONTROL else np.full_like(rates, -1),
+                **options,
             )
             if name == CONTROL:
                 verify_control(result, out.source(archive / f"{year}_{CONTROL}.csv"))
@@ -412,12 +506,19 @@ def main():
     parser.add_argument("--matches", action="store_true", help="also reproduce the frozen control")
     parser.add_argument("--enable-success", action="store_true", help="add the M1 match arm")
     parser.add_argument("--stream", type=int, choices=range(4), default=0)
+    parser.add_argument("--batter", action="store_true")
+    parser.add_argument("--runners", action="store_true", help="compare M3a and M3b with archived parents")
     args = parser.parse_args()
+    if args.runners and not args.batter:
+        parser.error("--runners requires --batter")
+    if args.batter and not (args.matches and args.enable_success):
+        parser.error("--batter requires --matches --enable-success")
     if not args.matches and (args.enable_success or args.stream):
         parser.error("--enable-success and --stream require --matches")
-    out = Snapshot(f"FinishStudy{args.stream}")
+    label = "RunnerFinish" if args.runners else ("BatterStudy" if args.batter else "FinishStudy")
+    out = Snapshot(f"{label}{args.stream}")
     out.config["research"].update(
-        experiment="FinishStudy",
+        experiment=label,
         first_year=2021,
         change="Conditional scoring after TrackRun2 acceptance",
     )
@@ -427,11 +528,11 @@ def main():
         raise ValueError("Use the normalized RunnerOutcomes export")
     d = classify(tags, records)
     folds = {year: fold(d, year) for year in YEARS}
-    scores = event_report(out, d, folds)
+    scores = event_report(out, d, folds)  # M1 event reference
     note = "Event diagnostics only."
     if args.matches:
-        note = match_report(out, d, folds, args.stream, args.enable_success)
-    out.finish("# Conditional scoring\n\n" + scores.to_string(index=False) + "\n\n" + note)
+        note = match_report(out, d, folds, args.stream, args.enable_success, **({"m2": True, "m3": args.runners} if args.batter else {}))
+    out.finish("# M1 conditional scoring reference\n\n" + scores.to_string(index=False) + "\n\n" + note)
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ After step 05, run `scripts/08_audit_history.py` and `scripts/09_validate_resear
 
 - [Research plan and experiment sequence](docs/research-plan.md)
 - [Conditional scoring versus TrackRun2, issue #30](docs/studies/finish-study.md)
+- [Player scoring, censored outcomes and bankroll comparisons](docs/studies/player-scoring.md)
 - [Audit and validation runbook](docs/research-runbook.md)
 - [Historical archive findings](docs/studies/archive.md)
 - [Frozen baseline results](docs/studies/H00.md)
