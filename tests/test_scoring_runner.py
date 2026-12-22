@@ -9,13 +9,15 @@ from pesisresearch import scoring_runner as sr
 def rows(spec, year=2024, game=1, batter=900, base=0.5, start=1):
     """Deterministic lone-runner-on-third attempts with distinct D keys.
 
-    spec: list of (runner, hits, misses). Every row is a confirmed attempt.
+    spec: list of (runner, hits, misses). Every row is a confirmed attempt inside regulation
+    (period 0-1, inning 0-3, appearance 1-10).
     """
     out, k = [], start
     for runner, hits, misses in spec:
         for y in [1] * hits + [0] * misses:
             out.append(
-                dict(game_id=game, period=0, inning=k // 50, turn=(k // 10) % 5,
+                dict(game_id=game + k // 400, period=(k // 200) % 2, inning=(k // 50) % 4,
+                     turn=(k // 10) % 5,
                      appearance=1 + k % 10, origin=3, mask=4, year=year,
                      attempt_y=1.0, success_y=float(y), baseline_p=base,
                      runner=runner, batter=batter)
@@ -201,6 +203,91 @@ class FitTest(unittest.TestCase):
         self.assertEqual(v[0], big)
         self.assertEqual(missing.tolist(), [False, True])
 
+    def test_nullable_float_ids(self):
+        """Float64, pandas Float64, Int64 and object missing values next to valid IDs."""
+        big = 2**40 + 1
+        cases = [
+            np.array([301.0, np.nan, big]),
+            pd.array([301.0, pd.NA, big], dtype="Float64"),
+            pd.array([301, pd.NA, big], dtype="Int64"),
+            np.array([301, None, big], dtype=object),
+            np.array([301.0, np.nan, big], dtype=object),
+            np.array([301, pd.NA, big], dtype=object),
+        ]
+        for values in cases:
+            v, missing = sr.ids(values)
+            self.assertEqual(v.dtype, np.int64)
+            self.assertEqual(v.tolist(), [301, 0, big])
+            self.assertEqual(missing.tolist(), [False, True, False])
+            v, missing = sr.ids(pd.Series(values))
+            self.assertEqual(v.tolist(), [301, 0, big])
+        v, missing = sr.ids(pd.array([pd.NA, pd.NA], dtype="Float64"))
+        self.assertEqual(missing.tolist(), [True, True])
+        # Exact integer and malformed-ID checks still apply to nullable floats.
+        for bad in [pd.array([301.5, pd.NA], dtype="Float64"),
+                    pd.array([0.0, pd.NA], dtype="Float64"),
+                    pd.array([-3.0], dtype="Float64"),
+                    pd.array([2.0**53 + 2], dtype="Float64"),
+                    pd.array([np.inf], dtype="Float64"),
+                    pd.array([301.0], dtype="Float32")]:
+            with self.assertRaises(ValueError):
+                sr.ids(bad)
+
+    def test_nullable_float_runner_in_fit(self):
+        h = history()
+        h["runner"] = pd.array(h.runner, dtype="Float64")
+        h.loc[0, "runner"] = pd.NA
+        model = sr.fit(h, 2025)
+        counts = model["exclusions"].set_index("reason").n
+        self.assertEqual(counts["missing_runner"], 1)
+        self.assertEqual(model["ids"].tolist(), [301, 302])
+        self.assertEqual(model["n"].tolist(), [9, 10])
+
+    def test_regulation_scope(self):
+        """Extra periods/innings are excluded before fitting; appearances must be positive."""
+        h = history()
+        a = sr.fit(h, 2025)
+        extra = rows([(202, 1, 0), (301, 0, 3)], start=500)
+        extra.loc[0, "period"] = 2  # the reported extra-period success
+        extra.loc[1, "period"] = 3
+        extra.loc[2, "inning"] = 4
+        extra.loc[3, "inning"] = 9
+        b = sr.fit(pd.concat([h, extra], ignore_index=True), 2025)
+        counts = b["exclusions"].set_index("reason").n
+        self.assertEqual(counts["not_regulation"], 4)
+        self.assertEqual(counts["kept"], 20)
+        self.assertEqual(counts.sum(), b["rows"])
+        pd.testing.assert_frame_equal(sr.effects(a), sr.effects(b))
+        q = pd.DataFrame(dict(runner=[202], origin=3, mask=4))
+        self.assertEqual(sr.predict(b, q, [0.5], True)[0], 0.5)
+        # Regulation screening comes before the state check.
+        both = rows([(301, 1, 0)], start=600).assign(period=2, origin=2)
+        c = sr.fit(pd.concat([h, both], ignore_index=True), 2025)
+        self.assertEqual(c["exclusions"].set_index("reason").n["not_regulation"], 1)
+        for col, value in [("appearance", 0), ("appearance", -1), ("appearance", 1.5),
+                           ("period", -1), ("inning", -1), ("inning", 0.5)]:
+            bad = h.copy()
+            bad.loc[3, col] = value
+            with self.assertRaises(ValueError, msg=(col, value)):
+                sr.fit(bad, 2025)
+
+    def test_post_cutoff_invariance_of_new_validations(self):
+        """Malformed or extra-period later seasons cannot change or break an earlier fit."""
+        h = history()
+        a = sr.effects(sr.fit(h, 2025))
+        future = rows([(202, 5, 0), (301, 0, 6), (302, 6, 0)], year=2025, start=700)
+        future["runner"] = pd.array(future.runner, dtype="Float64")
+        future.loc[0, "runner"] = pd.NA
+        future.loc[1, "runner"] = 301.5  # malformed ID
+        future.loc[2:4, "period"] = 2
+        future.loc[5, "inning"] = 6
+        future.loc[6, "appearance"] = 0
+        future.loc[7, "appearance"] = -2
+        future.loc[8, "period"] = -1
+        h2 = h.assign(runner=pd.array(h.runner, dtype="Float64"))
+        b = sr.effects(sr.fit(pd.concat([h2, future], ignore_index=True), 2025))
+        pd.testing.assert_frame_equal(a, b)
+
 
 class PredictTest(unittest.TestCase):
     def setUp(self):
@@ -247,6 +334,40 @@ class PredictTest(unittest.TestCase):
             sr.predict(self.model, q, [0.5, 0.5])
         with self.assertRaises(ValueError):
             sr.predict(self.model, q, [1.5])
+
+    def test_nullable_float_query(self):
+        """The reported TypeError: an enabled query with a pandas Float64 runner column."""
+        q = pd.DataFrame(dict(runner=pd.array([pd.NA], dtype="Float64"), origin=3))
+        np.testing.assert_array_equal(sr.predict(self.model, q, [0.5], True), [0.5])
+        q = pd.DataFrame(dict(runner=pd.array([301, pd.NA, 302, 777], dtype="Float64"),
+                              origin=3, mask=4))
+        base = np.array([0.4, 0.4, 0.4, 0.4])
+        out = sr.predict(self.model, q, base, enabled=True)
+        self.assertEqual(out[0], expit(sr.logit(0.4) + self.d[301]))
+        self.assertEqual(out[1], 0.4)  # missing
+        self.assertEqual(out[2], expit(sr.logit(0.4) + self.d[302]))
+        self.assertEqual(out[3], 0.4)  # unknown runner contributes zero
+        for dtype in ["Int64", object, np.float64]:
+            values = [301, None, 302, 777] if dtype is object else [301, np.nan, 302, 777]
+            if dtype == "Int64":
+                values = pd.array([301, pd.NA, 302, 777], dtype="Int64")
+            other = q.assign(runner=pd.Series(values, dtype=None if dtype == "Int64" else dtype))
+            np.testing.assert_array_equal(sr.predict(self.model, other, base, True), out)
+
+    def test_non_regulation_query_keeps_baseline(self):
+        q = pd.DataFrame(dict(runner=[301, 301, 301, 301, 302], origin=3, mask=4,
+                              period=[0, 2, 1, 0, 1], inning=[3, 0, 4, 0, 0],
+                              appearance=[1, 1, 1, 0, 7]))
+        base = np.array([0.4, 0.4, 0.4, 0.4, 0.4])
+        out = sr.predict(self.model, q, base, enabled=True)
+        self.assertEqual(out[0], expit(sr.logit(0.4) + self.d[301]))
+        np.testing.assert_array_equal(out[1:4], 0.4)  # extra period, extra inning, appearance 0
+        self.assertEqual(out[4], expit(sr.logit(0.4) + self.d[302]))
+        # Without the columns the scope is not explicit and the effect applies.
+        plain = sr.predict(self.model, q.drop(columns=["period", "inning", "appearance"]),
+                           base, True)
+        np.testing.assert_array_equal(plain[1:4], expit(sr.logit(0.4) + self.d[301]))
+        np.testing.assert_array_equal(sr.predict(self.model, q, base), base)
 
 
 class OwnerTest(unittest.TestCase):

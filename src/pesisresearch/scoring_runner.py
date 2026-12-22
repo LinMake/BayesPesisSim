@@ -37,6 +37,9 @@ FIELD = "runner"
 PRIOR_SD = 0.35
 ORIGIN = 3
 MASK = 4
+# Regulation scope of the shared contract: period 0-1, inning 0-3, appearance from 1.
+PERIODS = (0, 1)
+INNINGS = (0, 3)
 A = ["game_id", "period", "inning", "turn", "appearance"]
 D = A + ["origin"]
 REQUIRED = D + ["year", "attempt_y", "success_y", "baseline_p", FIELD]
@@ -45,7 +48,7 @@ REQUIRED = D + ["year", "attempt_y", "success_y", "baseline_p", FIELD]
 # the row. `batter` is only used to reject a runner ID equal to the batter's.
 OPTIONAL = ["mask", "runner_check", "batter"]
 # Exclusion checks among training rows, in sequential order. "kept" rows pass all of them.
-REASONS = ["not_third_alone", "hold", "unknown_attempt", "unknown_success"]
+REASONS = ["not_regulation", "not_third_alone", "hold", "unknown_attempt", "unknown_success"]
 REASONS += ["missing_runner", "runner_mismatch"]
 EFFECTS = ["field", "entity_id", "n", "hits", "delta", "sd", "prior_sd"]
 GTOL = 1e-10
@@ -57,8 +60,8 @@ EXACT = 2**53
 def ids(values, name="id"):
     """Parse entity IDs into (int64 array, missing mask) without float32 round trips.
 
-    Accepts integer dtypes, float64 (NaN = missing, values must be whole and below 2**53),
-    pandas nullable integers and object arrays of ints / whole floats / None / NaN / pd.NA.
+    Accepts integer dtypes, float64 and pandas nullable Float64 (NaN / pd.NA = missing, values
+    must be whole and below 2**53), pandas nullable integers and object arrays of ints / whole floats / None / NaN / pd.NA.
     IDs must be positive. Raises ValueError for booleans, strings, fractions, non-positive
     values, values beyond int64 and floats narrower than float64, which cannot hold large IDs.
     """
@@ -74,10 +77,11 @@ def ids(values, name="id"):
             raise ValueError(f"Malformed {name}: beyond int64")
         out, missing = raw.astype(np.int64), np.zeros(len(raw), bool)
     elif pd.api.types.is_float_dtype(s.dtype):
-        raw = s.to_numpy()
-        if raw.dtype.itemsize < 8:
-            raise ValueError(f"Malformed {name}: {raw.dtype} cannot hold large IDs exactly")
-        out, missing = _whole(raw.astype(np.float64), name)
+        # numpy float64 or pandas nullable Float64; pd.NA becomes NaN explicitly.
+        width = getattr(s.dtype, "numpy_dtype", s.dtype).itemsize
+        if width < 8:
+            raise ValueError(f"Malformed {name}: {s.dtype} cannot hold large IDs exactly")
+        out, missing = _whole(s.to_numpy(np.float64, na_value=np.nan), name)
     elif s.dtype == object:
         out, missing = np.ones(len(s), np.int64), np.zeros(len(s), bool)
         for i, v in enumerate(s.to_numpy()):
@@ -127,6 +131,27 @@ def _binary(values, name):
     if (np.isnan(x) & raw.notna().to_numpy()).any() or not np.isin(x[~np.isnan(x)], [0, 1]).all():
         raise ValueError(f"Inconsistent encoding: {name} must be 0, 1 or missing")
     return x
+
+
+def _whole_keys(t):
+    """Validate training period, inning (whole, >= 0) and appearance (whole, >= 1)."""
+    for c, low in [("period", 0), ("inning", 0), ("appearance", 1)]:
+        x = _num(t[c])
+        if np.isnan(x).any() or (x != np.floor(x)).any() or (x < low).any():
+            raise ValueError(f"Malformed {c}: whole numbers >= {low} required")
+
+
+def regulation(frame):
+    """Boolean array: rows inside regulation (period 0-1, inning 0-3, appearance >= 1).
+
+    Columns absent from the frame do not restrict. Missing or non-numeric values are outside.
+    """
+    out = np.ones(len(frame), bool)
+    for c, (low, high) in [("period", PERIODS), ("inning", INNINGS), ("appearance", (1, np.inf))]:
+        if c in frame:
+            x = _num(frame[c])
+            out &= (x >= low) & (x <= high) & (x == np.floor(x))
+    return out
 
 
 def _prior(prior_sd):
@@ -190,7 +215,9 @@ def screen(history, cutoff_year):
 
     Returns (training frame with a fresh positional index, reason array, runner IDs). Raises
     ValueError for missing columns, malformed years, IDs or labels, duplicate training D and
-    success labels on non-attempts. Later seasons are dropped before any other check.
+    success labels on non-attempts, and non-whole or negative period / inning or a non-positive
+    appearance. Rows outside regulation (period > 1 or inning > 3) are excluded as
+    not_regulation. Later seasons are dropped before any other check.
     """
     missing = [c for c in REQUIRED if c not in history.columns]
     if missing:
@@ -203,6 +230,7 @@ def screen(history, cutoff_year):
         raise ValueError("Missing appearance keys")
     if t.duplicated(D).any():
         raise ValueError("Duplicate training D")
+    _whole_keys(t)
     attempt = _binary(t["attempt_y"], "attempt_y")
     success = _binary(t["success_y"], "success_y")
     if (~np.isnan(success) & (attempt != 1)).any():
@@ -219,6 +247,7 @@ def screen(history, cutoff_year):
             differ = other != runner if c == "runner_check" else other == runner
             mismatch |= ~gone & ~absent & differ
     checks = [
+        ~regulation(t),
         ~state,
         attempt == 0,
         np.isnan(attempt),
@@ -325,8 +354,9 @@ def predict(model, query, baseline, enabled=False):
     baseline: parent probabilities, one per query row, within [0, 1]. Inactive (the default)
     returns the baseline exactly. When enabled, rows with a lone runner on third (origin 3,
     and mask 4 if a mask column is given) and a fitted runner get expit(logit(b) + delta).
-    Zero effects, unknown, missing or unseen runners, other states and boundary baselines (0
-    or 1) keep the exact baseline. The query is never modified or reordered.
+    Zero effects, unknown, missing or unseen runners, other states, rows explicitly outside
+    regulation (period / inning / appearance columns, when given, outside 0-1 / 0-3 / >= 1)
+    and boundary baselines (0 or 1) keep the exact baseline. The query is never modified or reordered.
     """
     b = np.asarray(baseline)
     if b.ndim != 1 or len(b) != len(query):
@@ -344,6 +374,7 @@ def predict(model, query, baseline, enabled=False):
         active &= _num(query["origin"]) == ORIGIN
     if "mask" in query:
         active &= _num(query["mask"]) == MASK
+    active &= regulation(query)
     active &= (out > 0) & (out < 1)
     out[active] = expit(logit(out[active]) + delta[active])
     return out

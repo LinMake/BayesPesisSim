@@ -64,18 +64,27 @@ owner_offsets(model, lineup_ids) -> float64 (games, 2, 13)
 
 Helpers: `objective(delta, offset, y, index, prior_sd)` (penalized NLL and gradient, an
 independent check), `increments(model, ids)` (logit increments, zero for missing or unseen),
-`ids(values)` (exact int64 ID parsing), `screen(history, cutoff_year)` and `logit`.
+`ids(values)` (exact int64 ID parsing; int, float64, pandas Int64/Float64 and object columns,
+with NaN / None / pd.NA as explicit missing), `regulation(frame)` (regulation-scope mask),
+`screen(history, cutoff_year)` and `logit`.
 
 Hierarchical MAP with approximate uncertainty, not posterior sampling. With one field the
 objective separates by runner, so a vectorized Newton iteration solves each level and `sd` uses
 the exact (diagonal) penalized curvature. Training rows are `year < cutoff_year`, filtered
 before any check. The first failing exclusion per row is counted in `model["exclusions"]` in
-the order not_third_alone (origin != 3 or mask != 4), hold (attempt_y = 0), unknown_attempt,
+the order not_regulation (period > 1 or inning > 3, e.g. extra periods), not_third_alone
+(origin != 3 or mask != 4), hold (attempt_y = 0), unknown_attempt,
 unknown_success, missing_runner, runner_mismatch (`runner_check` differs, or the runner equals
 the `batter`). Invalid inputs raise ValueError: missing columns, duplicate training D, a
 success label without a confirmed attempt, labels other than 0/1/missing, a kept baseline_p
-outside (0, 1), malformed or non-positive IDs, float32 IDs, non-integral years and a
-non-positive or non-finite prior_sd. No kept attempt is a valid fallback (`status`
+outside (0, 1), malformed or non-positive IDs, float32 IDs, non-integral years, non-whole or
+negative training period / inning, a non-positive or non-whole training appearance and a
+non-positive or non-finite prior_sd. All of these checks run only on rows with
+`year < cutoff_year`, so later seasons cannot change or break an earlier fit.
+
+In `predict`, when the query carries `period`, `inning` or `appearance`, rows outside
+regulation (period 0-1, inning 0-3, appearance >= 1; missing values count as outside) keep the
+exact baseline. Without those columns the scope is not explicit and does not restrict. No kept attempt is a valid fallback (`status`
 "no_history") whose predictions equal the baseline.
 
 Runnable example (from the worktree root):
