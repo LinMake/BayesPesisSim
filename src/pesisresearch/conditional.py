@@ -349,8 +349,19 @@ def turn(
         u = np.random.random()
         if inning_policy is not None:
             pos = state + 24 * used
-            idx = inning_choice(joker[pos, cursor], inning_policy[2][inning, pos, cursor],
-                                inning_policy[3][inning, pos, cursor], u)
+            if inning_policy[2].shape[0] == 150:
+                # Availability is measured before this choice, including the
+                # possibility that all three jokers have already batted.
+                idx = inning_choice(joker[pos, cursor], inning_policy[2][appearance, used, 0],
+                                    inning_policy[3][appearance, used, 0], u)
+                action = idx + 1 if idx < 3 and not used & (1 << idx) else 0
+                # Pack the four inning x 150 appearance x eight mask x four
+                # action counts across the existing twelve scratch rows.
+                cell = ((inning * 150 + appearance) * 8 + used) * 4 + action
+                totals[cell // 1600, 355 + cell % 1600] += 1
+            else:
+                idx = inning_choice(joker[pos, cursor], inning_policy[2][inning, pos, cursor],
+                                    inning_policy[3][inning, pos, cursor], u)
             if idx < 3 and not used & (1 << idx):
                 slot = 9 + idx
                 used |= 1 << idx
@@ -719,7 +730,7 @@ def games(
     if inning_policy is not None:
         if width != 155 or choices is None or audit != 2 or rule != 2:
             raise ValueError("Inning policy requires the tracked FourthOpen branch")
-        width = 355
+        width = 1955 if inning_policy[2].shape[0] == 150 else 355
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]

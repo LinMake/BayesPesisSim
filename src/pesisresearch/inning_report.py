@@ -26,7 +26,12 @@ def summarize(data, dims):
 
 
 def main():
-    out = Snapshot("InningComparison")
+    pairs = list(PARENT.items()) + [("FirstAll", "FourthOpen")]
+    compare("InningPolicy", "InningComparison", MODELS, pairs)
+
+
+def compare(label, report, models, pairs, diagnostics=None):
+    out = Snapshot(report)
 
     def read(key, folder):
         return pd.read_csv(out.source(folder / (key + ".csv")))
@@ -34,9 +39,9 @@ def main():
     def save(name, table):
         out.write(name, pd.DataFrame(table).round(8))
 
-    sim = completed(ROOT, "InningPolicySim0")
+    sim = completed(ROOT, label + "Sim0")
     archive = completed(ROOT, "FourthOrderSim0")
-    audit = completed(ROOT, "InningPolicyAudit0")
+    audit = completed(ROOT, label + "Audit0")
     g = read("forecasts", sim)
     if len(g) != 900 or not g.game_id.is_unique:
         raise ValueError("Unexpected coverage")
@@ -44,11 +49,13 @@ def main():
         f = f"{year}_FourthOpen.csv"
         if out.source(sim / f).read_bytes() != out.source(archive / f).read_bytes():
             raise ValueError("Control changed")
-    validate_structure(out, read, save, g, audit, MODELS)
+    validate_structure(out, read, save, g, audit, models)
+    if diagnostics:
+        diagnostics(read, save, audit)
     data = read("sequences", audit)
     yearly = summarize(data, ["year"])
     for year, batch in g.groupby("year"):
-        for name in MODELS:
+        for name in models:
             with np.load(out.source(audit / f"{year}_{name}.npz")) as f:
                 z = f["counts"][~batch.game_id.isin([76284, 76412]).to_numpy()].sum((0,1))
             rows = yearly[(yearly.year == year) & (yearly.model == name)]
@@ -61,23 +68,22 @@ def main():
     save("first_slots", first.groupby(["model", "band", "slot"])[
         ["n", "zero_out", "first_out", "added", "runs"]].sum().reset_index())
 
-    pairs = list(PARENT.items()) + [("FirstAll", "FourthOpen")]
-    keys, join, evaluate, finish = evaluation(out, read, save, g, sim, MODELS, lambda _: pairs)
-    evaluate(0, g, MODELS)
+    keys, join, evaluate, finish = evaluation(out, read, save, g, sim, models, lambda _: pairs)
+    evaluate(0, g, models)
     frames, checks = [], []
     for i in SEEDS:
         frame = g[keys].copy()
         join(frame, completed(ROOT, f"FourthOrderSim{i}"), ["FourthOpen"], i)
-        join(frame, completed(ROOT, f"InningPolicySim{i}"), MODELS[1:], i)
-        a = read("sequences", completed(ROOT, f"InningPolicyAudit{i}"))
+        join(frame, completed(ROOT, f"{label}Sim{i}"), models[1:], i)
+        a = read("sequences", completed(ROOT, f"{label}Audit{i}"))
         pd.testing.assert_frame_equal(data[data.model == "observed"].reset_index(drop=True),
                                       a[a.model == "observed"].reset_index(drop=True))
         checks.append(summarize(a[a.model != "observed"], []).assign(seed=i))
-        evaluate(i, frame, MODELS)
-        frames.append(frame[MODELS].to_numpy())
+        evaluate(i, frame, models)
+        frames.append(frame[models].to_numpy())
     avg = g[keys].copy()
-    avg[MODELS] = np.mean(frames, axis=0)
-    evaluate("mean", avg, MODELS)
+    avg[models] = np.mean(frames, axis=0)
+    evaluate("mean", avg, models)
     finish()
     save("repeat_innings", pd.concat(checks))
     out.finish("Control, innings, odds, seeds and ledgers checked.")
