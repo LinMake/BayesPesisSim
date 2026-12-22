@@ -46,3 +46,81 @@ Focused command with src on PYTHONPATH
 ```text
 python -m unittest discover -s tests -p test_scoring_batter.py
 ```
+
+## Implementation and usage
+
+Implemented in `src/pesisresearch/scoring_batter.py` with tests in `tests/test_scoring_batter.py`.
+
+```python
+fit(history, cutoff_year, prior_sd=0.25, maxiter=200, strict=True) -> dict
+effects(model) -> DataFrame[field, entity_id, n, hits, delta, sd, prior_sd]
+predict(model, query, baseline, enabled=False) -> float64 ndarray
+increments(model, ids) -> float64 ndarray shaped like ids
+lineup(model, line, keys, slots=SLOTS) -> float64 ndarray [game, side, slot]
+shift(baseline, delta) -> float64 ndarray
+```
+
+Fitting is hierarchical MAP with a Laplace SD, not posterior sampling. One batter field with independent N(0, prior_sd²) intercepts enters once on the logit scale with offset logit(baseline_p). The effects are uncentred, and no global intercept is added. With a single one-hot field the penalised Hessian is exactly diagonal, so `sd` is the full Laplace marginal SD at the MAP. The problem separates by batter and is solved by vectorised step-halving Newton iterations with a gradient tolerance. The model reports `converged`, `gradient` (max absolute summed gradient), `iterations`, `objective` (penalised log posterior) and `counts`. Rows with `year >= cutoff_year` are removed before any other validation or learning. Exclusions are counted in this order: `future`, `not_lone_third` (origin ≠ 3, or mask ≠ 4 when a `mask` column exists), `hold`, `unknown_attempt`, `unknown_success` and `missing_batter`.
+
+Runnable example (from the repository root with `src` on `PYTHONPATH`):
+
+```python
+import numpy as np
+import pandas as pd
+from pesisresearch import scoring_batter as sb
+
+# Confirmed attempts by a lone runner on third (origin 3, mask 4) with an injected baseline.
+spec = [(101, 8, 10), (102, 2, 10), (103, 80, 100)]
+rows = [dict(batter=b, success_y=int(k < hits)) for b, hits, n in spec for k in range(n)]
+history = pd.DataFrame(rows)
+i = np.arange(len(history))
+history = history.assign(
+    game_id=1 + i // 8, period=(i // 4) % 2, inning=i % 4, turn=0, appearance=1,
+    origin=3, mask=4, year=2024, attempt_y=1, baseline_p=0.5,
+)
+# A hold and a missing batter are excluded with counts.
+history.loc[len(history)] = dict(batter=101, success_y=np.nan, game_id=900, period=0, inning=0,
+                                 turn=0, appearance=1, origin=3, mask=4, year=2024,
+                                 attempt_y=0, baseline_p=np.nan)
+history["batter"] = history.batter.astype(object)
+history.loc[len(history)] = dict(batter=None, success_y=1, game_id=901, period=0, inning=0,
+                                 turn=0, appearance=1, origin=3, mask=4, year=2024,
+                                 attempt_y=1, baseline_p=0.5)
+
+model = sb.fit(history, cutoff_year=2025)
+print(sb.effects(model).round(4).to_string(index=False))
+print(model["counts"])
+print(model["converged"], f"{model['gradient']:.1e}", model["iterations"])
+
+query = pd.DataFrame(dict(batter=[101, 102, 103, 999, None], slot=[3, 3, 11, 5, 7]))
+baseline = np.array([0.5, 0.5, 0.5, 0.5, 1.0])
+print(sb.predict(model, query, baseline, enabled=True).round(4))
+print(sb.predict(model, query, baseline, enabled=False))
+
+# Table-to-lineup gather in [game, side, slot] order (slots "10".."12" hold joker IDs).
+line = pd.DataFrame(
+    [dict(game_id=70, team="H", **{s: 900 + int(s) for s in sb.SLOTS}),
+     dict(game_id=70, team="A", **{s: 900 + int(s) for s in sb.SLOTS})]
+).set_index(["game_id", "team"])
+line.loc[(70, "A"), "11"] = 103
+delta = sb.lineup(model, line, [(70, "H"), (70, "A")])
+print(delta.shape, delta[0, 1, 10].round(4), sb.shift(0.55, delta[0, 1, 10]).round(4))
+```
+
+Output (Python 3.10.20):
+
+```text
+ field  entity_id   n  hits   delta     sd  prior_sd
+batter        101  10     8  0.1622 0.2326      0.25
+batter        102  10     2 -0.1622 0.2326      0.25
+batter        103 100    80  0.7522 0.1627      0.25
+{'rows': 122, 'future': 0, 'not_lone_third': 0, 'hold': 1, 'unknown_attempt': 0, 'unknown_success': 0, 'missing_batter': 1, 'used': 120}
+True 9.1e-14 4
+[0.5405 0.4595 0.6797 0.5    1.    ]
+[0.5 0.5 0.5 0.5 1. ]
+(1, 2, 12) 0.7522 0.7217
+```
+
+Deltas for 101 and 102 are equal and opposite. Batter 103 has a larger delta and a smaller SD. The unseen batter 999, the missing batter and the boundary baseline 1.0 return the baseline exactly. With an expected probability of .8 and exactly 8/10 successes, the delta is zero to within 1e-12. The same player in slots 3 and 11 gets the same logit residual at equal baselines.
+
+Local integration hook (maintainer-owned wiring, inactive by default): after `hitter.prepare` builds `keys`, call `delta = sb.lineup(model, self.line, keys)` once per season. When `enabled`, replace the conditional success probability `p` for the batter at `[game, side, slot - 1]` with `sb.shift(p, delta[game, side, slot - 1])`. Joker positions use the joker ID in columns "10".."12". With the feature off, or with zero deltas, `p` is unchanged bit for bit.
