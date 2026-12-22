@@ -19,7 +19,14 @@ The attempt model is fitted on seasons strictly before `cutoff_year`:
   global  = (attempts + 0.5) / (n + 1)                      (Jeffreys mean)
   outs    = (attempts_o + 20 * global) / (n_o + 20)
   role    = (attempts_or + 40 * outs) / (n_or + 40),   role = (slot - 1) // 3
-An unseen cell equals its parent. With no training rows predict() returns the baseline.
+An unseen cell equals its parent. The fit reports `positives` (attempts), `negatives` (holds)
+and a `status`: "supported" only when the training seasons hold both classes; otherwise
+"no_training", "no_holds" or "no_attempts". predict() returns the supplied baseline unchanged for
+any status other than "supported", so a one-class history (for example a replay export whose
+non-attempt holds are nearly all unclassified) never yields a near-certain attempt forecast.
+Unknown attempts, pickoffs and unresolved rows keep their own audit reasons and are never
+converted into holds to create support. The confirmed success labels (success_y) in classify()
+output do not depend on the fit and stay available whatever its status.
 
 `redistribute` turns P(attempt | attempt or hold) and P(success | attempt) into four masses
 (other, hold, failure, success) that keep the supplied `other` mass. The "other" category is
@@ -45,7 +52,7 @@ REASONS = [
     "duplicate_key",          # D occurs more than once in the input
     "not_linked",             # no states.parquet join
     "missing_value",          # a required value is missing
-    "invalid_id",             # batter or state_batter not a positive integer
+    "invalid_id",             # batter, state_batter or a supplied runner not a positive integer
     "non_regulation",         # period not 0-1, inning not 0-3 or appearance < 1
     "unsupported_origin",     # origin other than third
     "invalid_context",        # outs not 0-2, slot not 1-12 or a non-integer year
@@ -72,14 +79,21 @@ ROLES = 4
 
 
 def _bool(r, c):
-    """(values, missing) of a boolean column; anything but True/False/0/1/NA is invalid."""
-    v = r[c]
-    missing = v.isna().to_numpy()
-    ok = v[~missing].map(lambda x: isinstance(x, (bool, np.bool_, int, np.integer, float))
-                         and x in (0, 1))
+    """(values, missing) of a boolean column; anything but True/False/0/1/NA is invalid.
+
+    Works through object values so nullable dtypes (pandas "boolean", "Int64") with pd.NA are
+    reported as missing instead of failing in a dtype-specific fill.
+    """
+    v = r[c].astype(object)
+    missing = v.isna().to_numpy(dtype=bool)
+    present = v[~missing]
+    ok = present.map(lambda x: isinstance(x, (bool, np.bool_, int, np.integer, float))
+                     and x in (0, 1))
     if not ok.all():
         raise ValueError(f"Inconsistent boolean encoding in {c}")
-    return np.where(missing, False, v.fillna(0).astype(bool).to_numpy()), missing
+    values = np.zeros(len(v), bool)
+    values[~missing] = [bool(x) for x in present]
+    return values, missing
 
 
 def _number(v, c):
@@ -137,6 +151,10 @@ def classify(linked):
     bad_id = np.zeros(n, bool)
     for c in IDS:
         bad_id |= ~(_integer(ids[c]) & (ids[c] > 0))
+    runner = _number(r["runner"], "runner") if "runner" in r else None
+    if runner is not None:
+        # A supplied runner ID must be a positive whole number; missing is an actor conflict.
+        bad_id |= ~np.isnan(runner) & ~(_integer(runner) & (runner > 0))
     fail["invalid_id"] = bad_id
     period, inning, app = num["period"], num["inning"], num["appearance"]
     fail["non_regulation"] = ~(
@@ -161,8 +179,7 @@ def classify(linked):
     fail["flagged"] = flagged
     fail["batter_mismatch"] = ids["batter"] != ids["state_batter"]
     actor = np.zeros(n, bool)
-    if "runner" in r:
-        runner = _number(r["runner"], "runner")
+    if runner is not None:
         actor = np.isnan(runner) | (runner == ids["state_batter"]) | (runner == ids["batter"])
     fail["actor_conflict"] = actor
     attempt, resolution, evidence = (text[c] for c in LABELS)
@@ -209,15 +226,28 @@ def _context(frame, what):
     return outs.astype(int), ((slot.astype(int) - 1) // 3)
 
 
+def _cutoff(cutoff_year):
+    """The cutoff as an int; booleans, non-numbers and non-integral values are invalid."""
+    ok = isinstance(cutoff_year, (int, np.integer, float, np.floating)) and not isinstance(
+        cutoff_year, (bool, np.bool_))
+    if not ok or not np.isfinite(cutoff_year) or cutoff_year != int(cutoff_year):
+        raise ValueError(f"cutoff_year must be an integral season, got {cutoff_year!r}")
+    return int(cutoff_year)
+
+
 def fit(history, cutoff_year):
     """Fit P(attempt | attempt or hold) on classified rows with year < cutoff_year.
 
     Rows of cutoff_year and later are dropped before any validation, support or prior, so
-    future labels cannot change the model. Raises ValueError on missing columns, a missing or
-    non-integer year, duplicate training D keys, attempt_y outside {0, 1} or invalid outs/slot.
-    Returns a dict with the global Jeffreys mean, pooled `outs` (3,) and `role` (3, 4) arrays,
-    `support` (n and attempts per outs x role cell) and sample counts.
+    future labels cannot change the model. Raises ValueError on a non-integral cutoff_year,
+    missing columns, a missing or non-integer year, duplicate training D keys, attempt_y outside
+    {0, 1} or invalid outs/slot. Returns a dict with the global Jeffreys mean, pooled `outs` (3,)
+    and `role` (3, 4) arrays, `support` (n and attempts per outs x role cell), sample counts,
+    `positives` and `negatives` (training attempts and holds) and `status`: "supported" when both
+    classes are present, else "no_training", "no_holds" or "no_attempts". `supported` is True
+    only for "supported"; predict() falls back to the baseline otherwise.
     """
+    cutoff_year = _cutoff(cutoff_year)
     missing = [c for c in D + ["year", "outs", "slot", "attempt_y"] if c not in history.columns]
     if missing:
         raise ValueError(f"Missing history columns {missing}")
@@ -247,16 +277,29 @@ def fit(history, cutoff_year):
              attempts=h_r.ravel().astype(int), p=p_r.ravel(),
              outs_n=n_o[grid[0]].astype(int), outs_p=p_o[grid[0]])
     )
-    return dict(cutoff_year=cutoff_year, n=n, attempts=int(hits), excluded=len(history) - n,
-                global_p=base, outs=p_o, role=p_r, support=support)
+    positives, negatives = int(hits), n - int(hits)
+    if n == 0:
+        status = "no_training"
+    elif negatives == 0:
+        status = "no_holds"
+    elif positives == 0:
+        status = "no_attempts"
+    else:
+        status = "supported"
+    return dict(cutoff_year=cutoff_year, n=n, attempts=positives, excluded=len(history) - n,
+                positives=positives, negatives=negatives, status=status,
+                supported=status == "supported", global_p=base, outs=p_o, role=p_r,
+                support=support)
 
 
 def predict(model, query, baseline, enabled=False):
     """P(attempt | attempt or hold) per query row as a float64 vector in query order.
 
-    With enabled=False, or a model fitted on no rows, the baseline (scalar or one value per
-    row) is returned unchanged. Otherwise outs and slot select the pooled (outs, role) cell.
-    Labels in the query are ignored; the query is not modified. Invalid outs/slot raise.
+    With enabled=False, or a model whose status is not "supported" (no training rows, or no
+    attempts or no holds before the cutoff), the baseline (scalar or one value per row) is
+    returned unchanged. Otherwise outs and slot select the pooled (outs, role) cell.
+    Labels in the query are ignored; the query is not modified. With enabled=True invalid
+    outs/slot raise, including on the fallback path.
     """
     base = np.asarray(baseline, dtype=np.float64)
     if base.ndim == 0:
@@ -265,9 +308,13 @@ def predict(model, query, baseline, enabled=False):
         raise ValueError("Baseline must be a scalar or one value per query row")
     else:
         base = base.copy()
-    if not enabled or model["n"] == 0:
+    if not enabled:
         return base
+    # An enabled call validates the query even when the model falls back, so an invalid query
+    # is never mistaken for a valid sparse fallback.
     outs, role = _context(query, "query")
+    if not model["supported"]:
+        return base
     return model["role"][outs, role].astype(np.float64)
 
 

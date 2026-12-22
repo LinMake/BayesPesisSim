@@ -191,6 +191,67 @@ class ClassifyTests(unittest.TestCase):
         c, audit = classify(frame(*SIX).iloc[:0])
         self.assertEqual((len(c), len(audit)), (0, 0))
 
+    def test_runner_ids(self):
+        rows = [record(1, "score", "confirmed", runner=-1),
+                record(2, "score", "confirmed", runner=0),
+                record(3, "score", "confirmed", runner=7.5),
+                record(4, "score", "confirmed", runner=None),
+                record(5, "score", "confirmed", runner=7.0),
+                record(6, "hold", runner=8)]
+        c, audit = classify(frame(*rows))
+        self.assertEqual(audit.reason.tolist(), ["invalid_id", "invalid_id", "invalid_id",
+                                                 "actor_conflict", "attempt", "hold"])
+        self.assertEqual(c.appearance.tolist(), [5, 6])
+        f = frame(*rows)
+        f["runner"] = pd.array([-1, 0, 7, None, 7, 8], dtype="Int64")
+        self.assertEqual(classify(f)[1].reason.tolist(), ["invalid_id", "invalid_id", "attempt",
+                                                          "actor_conflict", "attempt", "hold"])
+
+    def test_nullable_booleans(self):
+        f = frame(*SIX)
+        f["usable"] = pd.array([True, pd.NA, True, True, True, True], dtype="boolean")
+        f["quarantined"] = pd.array([False, False, pd.NA, False, False, False], dtype="boolean")
+        f["isolated"] = pd.array([1, 1, 1, pd.NA, 1, 1], dtype="Int64")
+        f["linked"] = pd.array([True] * 5 + [pd.NA], dtype="boolean")
+        before = f.copy()
+        c, audit = classify(f)
+        pd.testing.assert_frame_equal(f, before)
+        self.assertEqual(audit.reason.tolist(), ["attempt", "missing_value", "missing_value",
+                                                 "missing_value", "unknown_attempt",
+                                                 "missing_value"])
+        self.assertEqual(c.appearance.tolist(), [1])
+        f["usable"] = pd.array([True, False, True, True, True, True], dtype="boolean")
+        f["quarantined"] = pd.array([False] * 6, dtype="boolean")
+        f["isolated"] = pd.array([1] * 6, dtype="Int64")
+        f["linked"] = pd.array([True] * 6, dtype="boolean")
+        self.assertEqual(classify(f)[1].reason.tolist(), ["attempt", "not_usable", "attempt",
+                                                          "hold", "unknown_attempt", "unresolved"])
+        f["usable"] = pd.array([True, False, True, True, True, pd.NA], dtype="boolean")
+        f["isolated"] = pd.array([1, 1, 2, 1, 1, 1], dtype="Int64")
+        with self.assertRaises(ValueError):
+            classify(f)
+
+    def test_one_class_history_keeps_audit_and_success_labels(self):
+        # Only confirmed attempts survive; the unknown holds, pickoffs and unresolved rows are
+        # counted under their own reasons and never become holds.
+        rows = [record(1, "score", "confirmed"), record(2, "score", "confirmed"),
+                record(3, "wound", "confirmed"), record(4, "out", "confirmed"),
+                record(5, "out", "unknown"), record(6, "out", "unknown"),       # pickoffs
+                record(7, "hold", "unknown"), record(8, "hold", "unknown"),     # unknown holds
+                record(9, "hold", "unknown"),
+                record(10, "unresolved", "unknown", reason="disappeared")]
+        c, audit = classify(frame(*rows))
+        n = counts(audit).set_index("reason").n
+        self.assertEqual(n.to_dict(), {"attempt": 4, "unknown_attempt": 5, "unresolved": 1})
+        self.assertNotIn("hold", set(audit.reason))
+        self.assertEqual(c.attempt_y.tolist(), [1, 1, 1, 1])
+        m = fit(c, 2025)
+        self.assertEqual((m["status"], m["positives"], m["negatives"]), ("no_holds", 4, 0))
+        q = pd.DataFrame(dict(outs=[1], slot=[4]))
+        np.testing.assert_array_equal(predict(m, q, 0.42, True), [0.42])
+        # Confirmed success labels stay available for a success model despite the fallback.
+        self.assertEqual(c.success_y.tolist(), [1.0, 1.0, 0.0, 0.0])
+
     def test_counts(self):
         _, audit = classify(frame(*SIX))
         n = counts(audit).set_index("reason").n
@@ -227,13 +288,53 @@ class FitTests(unittest.TestCase):
 
     def test_positive_negative_sparse(self):
         q = pd.DataFrame(dict(outs=[1], slot=[1]))
-        pos = predict(fit(history([(2020, 1, 1, 1)] * 1), 2021), q, 0.5, enabled=True)[0]
-        neg = predict(fit(history([(2020, 1, 1, 0)]), 2021), q, 0.5, enabled=True)[0]
+        pos = predict(fit(history([(2020, 1, 1, 1)] * 2 + [(2020, 2, 1, 0)]), 2021), q, 0.5,
+                      enabled=True)[0]
+        neg = predict(fit(history([(2020, 1, 1, 0)] * 2 + [(2020, 2, 1, 1)]), 2021), q, 0.5,
+                      enabled=True)[0]
         self.assertGreater(pos, 0.5)
         self.assertLess(neg, 0.5)
         empty = fit(history([(2025, 1, 1, 1)]), 2021)
         self.assertEqual(empty["n"], 0)
         np.testing.assert_array_equal(predict(empty, q, 0.37, enabled=True), [0.37])
+        self.assertEqual((empty["status"], empty["supported"]), ("no_training", False))
+
+    def test_support_status_and_one_class_fallback(self):
+        q = pd.DataFrame(dict(outs=[0, 1, 2], slot=[1, 5, 12]))
+        base = np.array([0.31, np.nextafter(0.4, 0), 0.07])
+        cases = {
+            "all_positive": (history([(2023, o, 1, 1) for o in range(3)] * 4), 2024,
+                             "no_holds", 12, 0),
+            "all_negative": (history([(2023, o, 1, 0) for o in range(3)] * 4), 2024,
+                             "no_attempts", 0, 12),
+            # Holds exist only in the cutoff season and later: training is one-class.
+            "future_only_negatives": (history([(2023, 0, 1, 1)] * 5 + [(2024, 0, 1, 0)] * 3
+                                              + [(2026, 1, 4, 0)]), 2024, "no_holds", 5, 0),
+        }
+        for name, (h, cutoff, status, pos, neg) in cases.items():
+            with self.subTest(name):
+                m = fit(h, cutoff)
+                self.assertEqual((m["status"], m["supported"]), (status, False))
+                self.assertEqual((m["positives"], m["negatives"]), (pos, neg))
+                self.assertEqual(m["n"], pos + neg)
+                out = predict(m, q, base, enabled=True)
+                np.testing.assert_array_equal(out, base)
+                self.assertIsNot(out, base)
+                np.testing.assert_array_equal(predict(m, q, 0.25, True), [0.25] * 3)
+        # The future holds give support once the cutoff moves past them.
+        m = fit(cases["future_only_negatives"][0], 2025)
+        self.assertEqual((m["status"], m["positives"], m["negatives"]), ("supported", 5, 3))
+        self.assertTrue(m["supported"])
+        self.assertFalse(np.array_equal(predict(m, q, base, True), base))
+
+    def test_fractional_cutoff_rejected(self):
+        h = history([(2023, 0, 1, 1), (2024, 0, 1, 0), (2025, 0, 1, 0)])
+        for bad in (2024.5, np.float64(2024.5), np.nan, np.inf, True, "2025", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fit(h, bad)
+        for ok in (2025, np.int64(2025), 2025.0, np.float64(2025.0)):
+            m = fit(h, ok)
+            self.assertEqual((m["cutoff_year"], m["n"], m["status"]), (2025, 2, "supported"))
 
     def test_future_labels_cannot_change_estimates(self):
         h = history([(2022, 0, 1, 1), (2023, 1, 5, 0), (2023, 2, 10, 1)])
@@ -259,7 +360,8 @@ class FitTests(unittest.TestCase):
             fit(h.drop(columns="attempt_y"), 2024)
 
     def test_inactive_parity_and_query(self):
-        m = fit(history([(2022, 0, 1, 1)]), 2024)
+        m = fit(history([(2022, 0, 1, 1), (2022, 1, 1, 0)]), 2024)
+        self.assertTrue(m["supported"])
         q = pd.DataFrame(dict(outs=[0, 1, 2], slot=[1, 2, 3], attempt_y=[1, 1, 1]))
         before = q.copy()
         base = np.array([0.1, np.nextafter(0.2, 1), 1 / 3])
@@ -278,6 +380,11 @@ class FitTests(unittest.TestCase):
             predict(m, q.assign(outs=3), base, True)
         # Disabled ignores even an invalid query.
         np.testing.assert_array_equal(predict(m, q.assign(outs=3), base), base)
+        # A one-class fallback still rejects an invalid enabled query.
+        one = fit(history([(2022, 0, 1, 1)]), 2024)
+        np.testing.assert_array_equal(predict(one, q, base, True), base)
+        with self.assertRaises(ValueError):
+            predict(one, q.assign(slot=0), base, True)
 
     def test_row_order(self):
         m = fit(history([(2022, o, s, (o + s) % 2) for o in range(3) for s in range(1, 13)]),

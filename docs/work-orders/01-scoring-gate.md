@@ -70,12 +70,18 @@ classified, audit = classify(linked)
 print(audit.reason.tolist())
 print(classified[["appearance", "outs", "slot", "role", "attempt_y", "success_y"]])
 model = fit(classified, cutoff_year=2025)
-print(model["n"], model["attempts"], round(model["global_p"], 6))
+print(model["status"], model["positives"], model["negatives"], round(model["global_p"], 6))
 query = pd.DataFrame(dict(outs=[0, 2], slot=[2, 11]))
 a = predict(model, query, baseline=0.5, enabled=True)
 print(a.round(6), predict(model, query, baseline=0.5))
 print(redistribute(a, success_p=0.25, other_p=0.2).round(6))
 print(redistribute(0.6, 0.25, 0.2))
+# One-class training (no holds before the cutoff) falls back to the baseline.
+attempts_only = classified[classified.attempt_y == 1]
+one = fit(attempts_only, cutoff_year=2025)
+print(one["status"], one["positives"], one["negatives"],
+      predict(one, query, baseline=0.5, enabled=True))
+print(attempts_only.success_y.tolist())
 ```
 
 Output:
@@ -87,11 +93,31 @@ Output:
 1           2     0     2     0          1        0.0
 2           3     0     2     0          1        0.0
 3           4     0     2     0          0       <NA>
-4 3 0.7
+supported 3 1 0.7
 [0.712121 0.7     ] [0.5 0.5]
 [[0.2      0.230303 0.427273 0.142424]
  [0.2      0.24     0.42     0.14    ]]
 [[0.2  0.32 0.36 0.12]]
+no_holds 3 0 [0.5 0.5]
+[1.0, 0.0, 0.0]
 ```
 
 The pickoff (unknown attempt), the unresolved movement and the mismatched batter stay outside both fits. Four training rows give three attempts and one success. The all-outs-0 history leaves outs 2 unseen, so its prediction falls back to the global Jeffreys mean 0.7. `predict` without `enabled=True` returns the baseline unchanged. Audit reasons, in check order, are listed in `scoring_gate.REASONS`; kept rows read `attempt` or `hold`. `counts(audit)` gives sample and exclusion counts by year and reason.
+
+### Support status and fallback (review round 2)
+
+`fit` reports `positives` (training attempts), `negatives` (training holds) and `status`:
+`supported` only when the seasons before the cutoff contain both classes, otherwise
+`no_training`, `no_holds` or `no_attempts` (`supported` is the matching boolean). For any
+unsupported status `predict(..., enabled=True)` returns the supplied baseline exactly, after
+still validating the query's outs and slot. This matters for the existing linked replay export,
+where almost every hold is an unknown attempt: the attempt-only training seasons would otherwise
+give a near-certain attempt forecast. The gate does not widen the hold definition: unknown holds,
+pickoffs and unresolved rows keep their own audit reasons (`counts(audit)`), and any alternative
+replay definition is the maintainer's. `classify` still returns confirmed `success_y` labels for
+every kept attempt, independent of the fit status, so a success model can use them.
+
+Further validation: a supplied `runner` must be a positive whole number (`invalid_id`; a missing
+runner stays `actor_conflict`); nullable booleans with `pd.NA` give `missing_value`; and
+`cutoff_year` must be an integral season (2025 or 2025.0; 2024.5, NaN, booleans and strings
+raise ValueError).
