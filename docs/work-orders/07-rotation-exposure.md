@@ -44,3 +44,73 @@ Focused command with src on PYTHONPATH
 ```text
 python -m unittest discover -s tests -p test_rotation_exposure.py
 ```
+
+## Implementation notes
+
+`src/pesisresearch/rotation_exposure.py` provides `trace(rows)`, `summarize(trace)` and `compare(trace, reference="observed", by=("inning",))`. It is diagnostic only, reads no files and does not import sibling work orders or the simulator.
+
+- **Input.** One row per `(source, draw, game_id, period, inning, turn, appearance)` with `year, slot, runs, made, outs, s, end` and optional `skip` (explicitly observed skip distance before this batter, missing when not observed). Malformed inputs raise `ValueError`: missing columns, non-integral or out-of-range values, `s // 8 != outs`, observed draws other than 0, duplicate keys, appearances not contiguous from 1, or a year that changes within a half.
+- **Clock.** Follows `order_clock.replay`: the first regular anchors the order (its offset is `unknown_offset`), later regular gaps are `(slot - 1 - cursor) % 9`, three single-use jokers, and a reset to nine regular positions once per transition crossing an even run total, with the same cursor and joker mask. `left` = regular positions including the current regular after skips, plus unused jokers including the current joker. `capacity` is the number eligible after the play and any reset. Pre-turn fields (`cursor, regular, used, unused, prior, gap, skipped, left, joker_only`) never read later rows; `next_left` and `ending` are outcome labels.
+- **Endings.** Flags overlap: `third_out` (outs + made >= 3), `winning_turn` (final row with that code), `exhaustion` (capacity 0), `pair_extension` (a reset at zero capacity), `unresolved` (final row with none of these), `continued`. `ending` applies the precedence third_out > winning_turn > exhaustion > unresolved > quarantined successor > continue. `end` is read only on the final row of a half; a `three_outs` code without three outs is noted as `code_without_third`, and a `rotation_candidate` code without exhaustion as `candidate_not_exhausted`.
+- **Contradictions.** `after_third`, `after_exhaustion`, `outs` (pre-turn outs differ from the previous row's outs + made), `overrun`, `repeat_joker`, `skip_conflict` (an explicit skip that disagrees with the inferred gap, or a nonzero skip on a joker). The first contradiction and the rest of its half are quarantined. Skip status is `none`, `inferred`, `confirmed`, `conflict` or `unknown_offset`. Occupied-base gaps are flagged, not quarantined.
+- **Summary.** `exposure` covers depths 1-12 for every source/year/inning present, with raw counts summed over draws, `draws`, `weight = 1/draws`, `started` halves, `*_per100` rates per 100 started halves and blank (NaN) conditional rates without support. `flows` lists every transition (`from_depth` 13 is a half start, `to_depth` 0 a termination; kinds `start, step, jump, reset, third_out, winning_turn, exhaustion, unresolved, quarantined`). A fully quarantined half is censored at the start. Summaries raise if entries, exits and half terminations do not balance. `exclusions` counts contradictions, quarantined rows and halves, unresolved endings, unknown offsets, inferred and confirmed skips (with positions), occupied gaps and ending-code notes.
+- **Comparison.** Restricts to game IDs present in every source and draw, lists half-level omissions and extras per draw, and expresses entries per 100 expected halves (reference halves times the source's draws). For each depth d it uses the exact identity `entries = started + reset_up + reset_land - endings above d (by cause) - jumps landing below d`, so `delta` versus the reference splits exactly into `started` (omissions), pair resets, `third_out`, `winning_turn`, `exhaustion`, `unresolved`, `quarantined` and `jump`; `residual` is zero.
+
+## Usage
+
+Run from the repository root with `src` on `PYTHONPATH`.
+
+```python
+import pandas as pd
+from pesisresearch.rotation_exposure import trace, summarize, compare
+
+def half(source, slots, made, runs=None, end="three_outs", draw=0):
+    n = len(slots)
+    outs = [sum(made[:k]) for k in range(n)]
+    return pd.DataFrame(dict(source=source, draw=draw, game_id=1, period=0, inning=0, turn=0,
+                             appearance=range(1, n + 1), year=2025, slot=slots,
+                             runs=runs or [0] * n, made=made, outs=outs,
+                             s=[8 * o for o in outs], end=[""] * (n - 1) + [end]))
+
+rows = pd.concat([
+    half("observed", list(range(1, 10)), [0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    half("Early", list(range(1, 7)), [0, 1, 0, 1, 0, 1]),   # third out three turns sooner
+    half("Jump", [1, 2, 3, 9], [0, 1, 1, 1]),               # skips positions 4-8
+], ignore_index=True)
+t = trace(rows)
+print(t.loc[t.source == "Jump", ["slot", "cursor", "gap", "skipped", "left", "capacity", "ending"]])
+exposure, flows, exclusions = summarize(t)
+print(flows[flows.source == "Jump"].to_string(index=False))
+contrast, omissions = compare(t)
+cols = ["source", "depth", "reference", "value", "delta", "third_out", "jump"]
+print(contrast.loc[contrast.depth.isin([5, 7]), cols].to_string(index=False))
+```
+
+Output:
+
+```text
+    slot  cursor  gap          skipped  left  capacity     ending
+15     1      -1    0               ()    12        11   continue
+16     2       1    0               ()    11        10   continue
+17     3       2    0               ()    10         9   continue
+18     9       3    5  (4, 5, 6, 7, 8)     4         3  third_out
+source  year  inning  from_depth  to_depth      kind  turns
+  Jump  2025       0           4         0 third_out      1
+  Jump  2025       0          10         4      jump      1
+  Jump  2025       0          11        10      step      1
+  Jump  2025       0          12        11      step      1
+  Jump  2025       0          13        12     start      1
+source  depth  reference  value  delta  third_out   jump
+ Early      5      100.0    0.0 -100.0     -100.0    0.0
+ Early      7      100.0  100.0    0.0        0.0    0.0
+  Jump      5      100.0    0.0 -100.0        0.0 -100.0
+  Jump      7      100.0    0.0 -100.0        0.0 -100.0
+```
+
+Early loses depth 5 to an earlier third out; Jump loses depths 5 and 7 to a jump from ten to four left.
+
+## Local integration hook
+
+Observed rows: `trace(late_order.history(out, data).assign(source="observed", draw=0))` supplies every required column (`year, slot, runs, made, outs, s, end` and the keys). A verified marker distance can be passed as `skip = gap.where(marked)`; leave it missing otherwise. Use the full panel, not the `clean` subset, so that quarantine is applied here.
+
+Simulated rows need counters the simulator does not export today. `LateOrder.record_slots` only receives `slots[..., 1983:]` summed by `left` (`n, out, terminal, score, extension, joker, jump, links, returns`). Either export per-appearance rows from `conditional.turn` for a fixed subset of fixtures and draws (game_id, period, inning, turn, appearance, slot, runs, outs added, pre-turn state and a final-row ending code: terminal, winning chase, clock stop or appearance cap), or add per-(inning, left) accumulators for: first entries vs revisits; departures by next `left` (12 x 12) and by termination cause (third out, winning, explicit stop, censored at 150 appearances); downward moves by skip vs pair reset; pair resets at zero capacity; joker-only turns; and halves started and halves played per fixture/inning/turn so omitted replies can be counted. The aggregate CSVs in `docs/studies/late-results` cannot supply these and must not be used to invent turns.
