@@ -319,6 +319,15 @@ def after_pair(stage, remaining, prior, runs):
 
 
 @njit(cache=True)
+def late_weight(late, left, state, item):
+    if late is None or left > 3:
+        return 1.
+    dest = item % 25
+    category = 2 if dest == 24 else int(dest // 8 > state // 8)
+    return late[1][left-1, state, category, int(item >= 25)]
+
+
+@njit(cache=True)
 def turn(
     base,
     joker,
@@ -342,6 +351,7 @@ def turn(
     key=0,
     inning_policy=None,
     clock=0,
+    late=None,
 ):
     intercept, slope, confirmed, rate = extra
     state = 0
@@ -350,6 +360,12 @@ def turn(
     remaining = 9
     regular = 0
     opening = pressure is not None and pressure.shape[1] >= 15560 and inning < 4
+    # Optional previous terminal state. The ordinary cursor still determines
+    # the joker draw. Only a regular opening the next half uses this context.
+    previous_state = -1
+    if late is not None and cursor >= 9:
+        previous_state = cursor // 9 - 1
+        cursor %= 9
     resume = cursor < 0
     if resume:
         cursor = -cursor - 1
@@ -411,6 +427,8 @@ def turn(
                     # regulation innings. Joker selection has already happened.
                     if skip.shape[0] == 6 and appearance == 0 and 0 < inning < 4:
                         cutoff = skip[2 + inning, cursor, idx]
+                        if late is not None and previous_state >= 0:
+                            cutoff = late[0][previous_state, cursor, idx]
                     if inning_policy is not None and anchored:
                         cutoff = inning_policy[1][inning, state // 8, cursor, idx]
                     if (
@@ -443,6 +461,9 @@ def turn(
             slot = cursor
             resume = False
             cursor = (cursor + 1) % 9
+        available_now = 0
+        if late is not None:
+            available_now = remaining + 4 - (used & 1) - ((used >> 1) & 1) - ((used >> 2) & 1)
         if inning_policy is not None and inning_policy[2].shape[0] == 150:
             # Record actual choices, including forced calls. Pack the four
             # inning x 150 appearance x eight mask x four action counts.
@@ -509,7 +530,9 @@ def turn(
                 totals[slot, 117 + 2 * b] += owners[b] < 12
             while np.random.random() >= skill[slot, state, item] * advance_accept(
                 delta, mask, item
-            ) * out_accept(inning_policy, inning, band, slot, state, item):
+            ) * out_accept(inning_policy, inning, band, slot, state, item) * late_weight(
+                late, available_now, state, item
+            ):
                 u = np.random.random()
                 # Retry the same proposal, including its runner identity.
                 if hold != 0 or pick != 0:
@@ -668,6 +691,20 @@ def turn(
             else:
                 next_owners(state % 8, item, slot, owners, scratch)
             owners, scratch = scratch, owners
+        if late is not None:
+            row = totals[available_now-1]
+            row[1983] += 1
+            row[1984] += item % 25 // 8 > state // 8
+            row[1985] += item % 25 == 24
+            row[1986] += item >= 25
+            row[1987] += runs % 2 + item // 25 >= 2
+            row[1988] += slot >= 9
+            row[1989] += jumped if anchored else 0
+            if appearance == 0 and previous_state >= 0 and slot < 9:
+                row[1990] += 1
+                row[1991] += jumped == 8
+            if inning < 3 and item % 25 == 24 and slot < 9:
+                cursor += 9 * (state + 1)
         state = item % 25
         prior = runs
         runs += item // 25
@@ -732,6 +769,7 @@ def games(
     tracking=None,
     skip_decided=False,
     inning_policy=None,
+    late=None,
 ):
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation.
 
@@ -770,6 +808,10 @@ def games(
             width += 28
     elif rule >= 4:
         raise ValueError("Clock requires the audited branch")
+    if late is not None:
+        if rule != 6 or width != 1983:
+            raise ValueError("Late pressure needs the repeated pair clock")
+        width += 9
     slots = np.zeros((len(theta), 2, 12, width if audit == 2 else (9 if audit else 3)))
     for k in range(len(theta)):
         home_choices = joker if choices is None else choices[k, 0]
@@ -841,6 +883,7 @@ def games(
                                 key,
                                 inning_policy,
                                 rule if rule >= 4 else 0,
+                                late,
                             )
                             if side:
                                 j = cursor

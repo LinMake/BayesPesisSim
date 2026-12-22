@@ -30,7 +30,8 @@ def main():
     compare("InningPolicy", "InningComparison", MODELS, pairs)
 
 
-def compare(label, report, models, pairs, diagnostics=None, clocks=()):
+def compare(label, report, models, pairs, diagnostics=None, clocks=(),
+            archive_label="FourthOrder", extra_control=False):
     out = Snapshot(report)
 
     def read(key, folder):
@@ -40,13 +41,13 @@ def compare(label, report, models, pairs, diagnostics=None, clocks=()):
         out.write(name, pd.DataFrame(table).round(8))
 
     sim = completed(ROOT, label + "Sim0")
-    archive = completed(ROOT, "FourthOrderSim0")
+    archive = completed(ROOT, archive_label + "Sim0")
     audit = completed(ROOT, label + "Audit0")
     g = read("forecasts", sim)
     if len(g) != 900 or not g.game_id.is_unique:
         raise ValueError("Unexpected coverage")
     for year in range(2023, 2027):
-        f = f"{year}_FourthOpen.csv"
+        f = f"{year}_{models[0]}.csv"
         if out.source(sim / f).read_bytes() != out.source(archive / f).read_bytes():
             raise ValueError("Control changed")
     validate_structure(out, read, save, g, audit, models, clocks)
@@ -69,21 +70,26 @@ def compare(label, report, models, pairs, diagnostics=None, clocks=()):
         ["n", "zero_out", "first_out", "added", "runs"]].sum().reset_index())
 
     keys, join, evaluate, finish = evaluation(out, read, save, g, sim, models, lambda _: pairs)
-    evaluate(0, g, models)
+    names = models + (["FourthOpen"] if extra_control else [])
+    if extra_control:
+        join(g, completed(ROOT, "FourthOrderSim0"), ["FourthOpen"], 0)
+    evaluate(0, g, names)
     frames, checks = [], []
     for i in SEEDS:
         frame = g[keys].copy()
-        join(frame, completed(ROOT, f"FourthOrderSim{i}"), ["FourthOpen"], i)
+        join(frame, completed(ROOT, f"{archive_label}Sim{i}"), models[:1], i)
+        if extra_control:
+            join(frame, completed(ROOT, f"FourthOrderSim{i}"), ["FourthOpen"], i)
         join(frame, completed(ROOT, f"{label}Sim{i}"), models[1:], i)
         a = read("sequences", completed(ROOT, f"{label}Audit{i}"))
         pd.testing.assert_frame_equal(data[data.model == "observed"].reset_index(drop=True),
                                       a[a.model == "observed"].reset_index(drop=True))
         checks.append(summarize(a[a.model != "observed"], []).assign(seed=i))
-        evaluate(i, frame, models)
-        frames.append(frame[models].to_numpy())
+        evaluate(i, frame, names)
+        frames.append(frame[names].to_numpy())
     avg = g[keys].copy()
-    avg[models] = np.mean(frames, axis=0)
-    evaluate("mean", avg, models)
+    avg[names] = np.mean(frames, axis=0)
+    evaluate("mean", avg, names)
     finish()
     save("repeat_innings", pd.concat(checks))
     out.finish("Control, innings, odds, seeds and ledgers checked.")
