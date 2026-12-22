@@ -50,3 +50,62 @@ Focused command with src on PYTHONPATH
 ```text
 python -m unittest discover -s tests -p test_scoring_defense.py
 ```
+
+## Implementation and usage
+
+`src/pesisresearch/scoring_defense.py` implements the shared interface:
+
+- `fit(history, cutoff_year, mode="joint", pitcher_sd=0.20, team_sd=0.20) -> dict`
+- `effects(model) -> DataFrame` with columns mode, field, entity_id, n, hits, delta, sd, prior_sd, partners, sd_method
+- `predict(model, query, baseline, enabled=False) -> np.ndarray` (float64)
+
+Fields are `pitcher` and `opp` (defending team); mode `"team"` fits field `opp`. Training keeps rows with `year < cutoff_year` first, then lone-third starts (origin 3, mask 4 when a mask column is present) with `attempt_y = 1` and a known `success_y`. `exclusions` counts the sequential stages rows, post_cutoff, past, not_lone_third, hold, unknown, missing_id, used. Joint training needs both IDs. At prediction any known component is added and unknown or missing IDs add zero.
+
+Estimation is hierarchical MAP, not posterior sampling: damped Newton on the summed Bernoulli log likelihood with offset `logit(baseline_p)` plus `sum(b^2) / (2 SD^2)`, no global intercept and no centring. A fit raises `ValueError` if the largest absolute gradient stays above `GTOL = 1e-8` after 100 steps. The model reports `converged`, `iterations`, `gradient`, `objective` and `prior_sd`. `sd` is `1 / sqrt(diag(penalised curvature))` at the mode. This is exact Laplace in single-field modes and labelled `diagonal_laplace` in joint mode, where it ignores the pitcher-team correlation.
+
+Sign: positive `delta` raises the offense's scoring probability. For a prevention display use `-delta`. A pitcher who always faces batters with one team behind him is separated from that defense only by the priors. The two increments split as `pitcher_sd^2 : team_sd^2`. `partners` and `model["single_partner"]` flag such levels. If a `team` or `offense` (batting team) column is supplied, rows with `opp` equal to it are rejected as a home/away inversion.
+
+Run from the repository root with `src` on `PYTHONPATH`. `tests/test_scoring_defense.py` executes this block.
+
+```python
+import numpy as np
+import pandas as pd
+from pesisresearch import scoring_defense as sd
+
+# Crossed acceptance design: 2 pitchers x 2 defending teams, 20 confirmed attempts per cell,
+# parent baseline .5. The integer 1 is both a pitcher ID and a team ID.
+hits = {(1, 1): 4, (1, 2): 8, (2, 1): 12, (2, 2): 16}
+history = pd.DataFrame(
+    [
+        dict(game_id=1000 * p + 100 * t + k, period=0, inning=1, turn=1, appearance=1, origin=3,
+             year=2024, attempt_y=1, success_y=int(k < h), baseline_p=0.5, pitcher=p, opp=t)
+        for (p, t), h in hits.items()
+        for k in range(20)
+    ]
+)
+model = sd.fit(history, cutoff_year=2025, mode="joint", pitcher_sd=0.20, team_sd=0.20)
+print(sd.effects(model).round(4).to_string(index=False))
+print(model["exclusions"], model["single_partner"], model["iterations"])
+
+# Projected pitcher and canonical opponent for 2025 queries; 99 is unseen, None is unknown.
+query = pd.DataFrame(dict(pitcher=[1, 99, None, 2], opp=[1, 2, None, 2]))
+baseline = np.array([0.40, 0.40, 0.40, 1.0])  # parent probabilities, offense effects included
+probabilities = sd.predict(model, query, baseline, enabled=True)
+print(probabilities.round(4))
+print(sd.predict(model, query, baseline))  # disabled: the exact baseline
+```
+
+Output:
+
+```text
+ mode   field  entity_id  n  hits   delta     sd  prior_sd  partners        sd_method
+joint pitcher          1 40    12 -0.2291 0.1694       0.2         2 diagonal_laplace
+joint pitcher          2 40    28  0.2291 0.1694       0.2         2 diagonal_laplace
+joint     opp          1 40    16 -0.1147 0.1694       0.2         2 diagonal_laplace
+joint     opp          2 40    24  0.1147 0.1694       0.2         2 diagonal_laplace
+{'rows': 80, 'post_cutoff': 0, 'past': 80, 'not_lone_third': 0, 'hold': 0, 'unknown': 0, 'missing_id': 0, 'used': 80} {'pitcher': 0, 'opp': 0} 3
+[0.321  0.4278 0.4    1.    ]
+[0.4 0.4 0.4 1. ]
+```
+
+These are synthetic fixtures and make no claim about historical model improvement.
