@@ -291,6 +291,77 @@ class PredictTests(unittest.TestCase):
         self.assertEqual(obj[1], 0.5)
 
 
+class ContextScopeTests(unittest.TestCase):
+    """Inference scope matches training: only regulation lone-third rows are shifted when the
+    context columns are supplied; batter-only queries shift every row as documented."""
+
+    def setUp(self):
+        self.model = sb.fit(events([(101, 1, 1)]), 2025)
+        self.delta = sb.effects(self.model).set_index("entity_id").delta[101]
+        self.assertGreater(self.delta, 0)
+        self.shifted = float(expit(self.delta))
+
+    def predict(self, **columns):
+        q = pd.DataFrame(dict(batter=[101] * len(next(iter(columns.values()))), **columns))
+        return sb.predict(self.model, q, np.full(len(q), 0.5), enabled=True)
+
+    def test_reported_non_third_rows_keep_parent(self):
+        # Review repro: origin=1, mask=1 returned .50769171 instead of .5.
+        self.assertEqual(self.predict(origin=[1], mask=[1])[0], 0.5)
+        self.assertEqual(self.predict(mask=[1])[0], 0.5)
+        self.assertEqual(self.predict(origin=[1])[0], 0.5)
+
+    def test_mixed_state_same_batter(self):
+        # Same batter on mask 4 and mask 1, with and without origin: only the eligible row changes.
+        with_origin = self.predict(origin=[3, 1], mask=[4, 1])
+        without_origin = self.predict(mask=[4, 1])
+        for p in (with_origin, without_origin):
+            self.assertEqual(p[0], self.shifted)
+            self.assertEqual(p[1], 0.5)
+        np.testing.assert_array_equal(with_origin, without_origin)
+
+    def test_origin_three_without_lone_mask_keeps_parent(self):
+        p = self.predict(origin=[3, 3, 3], mask=[4, 5, 7])
+        np.testing.assert_array_equal(p, [self.shifted, 0.5, 0.5])
+
+    def test_non_regulation_period_keeps_parent(self):
+        p = self.predict(origin=[3, 3, 3], mask=[4, 4, 4], period=[0, 1, 2])
+        np.testing.assert_array_equal(p, [self.shifted, self.shifted, 0.5])
+
+    def test_missing_context_keeps_parent(self):
+        p = self.predict(
+            origin=pd.Series([3, None, 3, 3], dtype=object),
+            mask=pd.Series([4, 4, np.nan, 4], dtype=object),
+            period=pd.Series([0, 0, 0, None], dtype=object),
+        )
+        np.testing.assert_array_equal(p, [self.shifted, 0.5, 0.5, 0.5])
+
+    def test_batter_only_query_shifts_every_row(self):
+        q = pd.DataFrame(dict(batter=[101, 101]))
+        p = sb.predict(self.model, q, [0.5, 0.2], enabled=True)
+        self.assertEqual(p[0], self.shifted)
+        np.testing.assert_allclose(logit(p[1]) - logit(0.2), self.delta, atol=1e-12)
+
+    def test_full_state_grid(self):
+        grid = pd.DataFrame(
+            [(o, m, per) for o in range(1, 5) for m in range(8) for per in range(3)],
+            columns=["origin", "mask", "period"],
+        )
+        q = grid.assign(batter=101)
+        base = np.linspace(0.05, 0.95, len(q))
+        p = sb.predict(self.model, q, base, enabled=True)
+        eligible = ((grid.origin == 3) & (grid["mask"] == 4) & (grid.period <= 1)).to_numpy()
+        self.assertEqual(int(eligible.sum()), 2)
+        np.testing.assert_array_equal(p[~eligible], base[~eligible])
+        np.testing.assert_allclose(logit(p[eligible]) - logit(base[eligible]), self.delta, atol=1e-12)
+
+    def test_malformed_context_rejected(self):
+        for col, bad in [("origin", [2.5]), ("mask", ["4"]), ("mask", [8]), ("period", [True]),
+                         ("period", [-1])]:
+            with self.assertRaises(ValueError, msg=(col, bad)):
+                self.predict(**{col: bad})
+
+
 class MalformedTests(unittest.TestCase):
     def assertRejects(self, frame, *args, **kw):
         with self.assertRaises(ValueError):

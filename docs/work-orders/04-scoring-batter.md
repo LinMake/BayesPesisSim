@@ -97,6 +97,11 @@ baseline = np.array([0.5, 0.5, 0.5, 0.5, 1.0])
 print(sb.predict(model, query, baseline, enabled=True).round(4))
 print(sb.predict(model, query, baseline, enabled=False))
 
+# Mixed states: with context columns only regulation lone-third rows (origin 3, mask 4,
+# period 0-1) shift; other rows keep the parent forecast exactly.
+grid = pd.DataFrame(dict(batter=103, origin=[3, 1, 3, 3], mask=[4, 1, 4, 5], period=[0, 0, 2, 1]))
+print(sb.predict(model, grid, np.full(4, 0.5), enabled=True).round(4))
+
 # Table-to-lineup gather in [game, side, slot] order (slots "10".."12" hold joker IDs).
 line = pd.DataFrame(
     [dict(game_id=70, team="H", **{s: 900 + int(s) for s in sb.SLOTS}),
@@ -118,9 +123,12 @@ batter        103 100    80  0.7522 0.1627      0.25
 True 9.1e-14 4
 [0.5405 0.4595 0.6797 0.5    1.    ]
 [0.5 0.5 0.5 0.5 1. ]
+[0.6797 0.5    0.5    0.5   ]
 (1, 2, 12) 0.7522 0.7217
 ```
 
-Deltas for 101 and 102 are equal and opposite. Batter 103 has a larger delta and a smaller SD. The unseen batter 999, the missing batter and the boundary baseline 1.0 return the baseline exactly. With an expected probability of .8 and exactly 8/10 successes, the delta is zero to within 1e-12. The same player in slots 3 and 11 gets the same logit residual at equal baselines.
+Deltas for 101 and 102 are equal and opposite. Batter 103 has a larger delta and a smaller SD. The unseen batter 999, the missing batter and the boundary baseline 1.0 return the baseline exactly. With an expected probability of .8 and exactly 8/10 successes, the delta is zero to within 1e-12. The same player in slots 3 and 11 gets the same logit residual at equal baselines. In the mixed-state query only the first row (origin 3, mask 4, period 0) changes.
+
+Inference scope matches training. When a query supplies any of the context columns `origin`, `mask` or `period`, `predict` shifts only rows with origin 3, mask 4 and regulation period 0–1. Other rows, and rows with a missing value in a supplied context column, return the parent value exactly. Malformed context values raise ValueError. A batter-only query, with none of these columns, is treated as already restricted to regulation lone-third attempts and every row is shifted. `lineup` and `shift` carry no state, so the caller applies `shift` only to the lone-third conditional success probability.
 
 Local integration hook (maintainer-owned wiring, inactive by default): after `hitter.prepare` builds `keys`, call `delta = sb.lineup(model, self.line, keys)` once per season. When `enabled`, replace the conditional success probability `p` for the batter at `[game, side, slot - 1]` with `sb.shift(p, delta[game, side, slot - 1])`. Joker positions use the joker ID in columns "10".."12". With the feature off, or with zero deltas, `p` is unchanged bit for bit.

@@ -54,6 +54,9 @@ KEYS = ["game_id", "period", "inning", "turn", "appearance"]
 D = KEYS + ["origin"]
 REQUIRED = D + ["year", "attempt_y", "success_y", "baseline_p", FIELD]
 SLOTS = [str(i) for i in range(1, 13)]
+# Optional query context columns at inference: (column, eligible values, low, high). Rows outside
+# the fitted lone-third regulation scope keep the parent forecast exactly.
+CONTEXT = [("origin", [ORIGIN], 0, None), ("mask", [MASK], 0, 7), ("period", [0, 1], 0, None)]
 COLUMNS = ["field", "entity_id", "n", "hits", "delta", "sd", "prior_sd"]
 # Exclusion counts, applied in this order so that every row is counted once.
 COUNTS = [
@@ -397,7 +400,10 @@ def predict(model, query, baseline, enabled=False):
     When ``enabled`` is False the baseline is returned unchanged (``model`` may be None). When
     enabled, ``query[FIELD]`` must hold the announced or simulated batter (positive integer or
     missing); missing and unseen batters, zero effects and boundary baselines return the exact
-    baseline. Labels or other columns in ``query`` are ignored. Neither input is modified,
+    baseline. Optional context columns restrict the shift to the fitted scope: when ``origin``,
+    ``mask`` or ``period`` is supplied, rows with origin != 3, mask != 4, period outside the
+    regulation periods 0-1, or a missing value in a supplied context column return the exact
+    baseline. A batter-only query treats every row as a lone-third regulation attempt. Labels or other columns in ``query`` are ignored. Neither input is modified,
     reordered or expanded.
     """
     if not isinstance(query, pd.DataFrame):
@@ -409,7 +415,20 @@ def predict(model, query, baseline, enabled=False):
         raise ValueError("enabled prediction needs a fitted model")
     if FIELD not in query.columns:
         raise ValueError(f"query is missing column {FIELD!r}")
-    return shift(p, increments(model, query[FIELD].to_numpy()))
+    delta = increments(model, query[FIELD].to_numpy())
+    return shift(p, np.where(_eligible(query), delta, 0.0))
+
+
+def _eligible(query):
+    """Rows inside the fitted scope, judged only from the context columns that are supplied:
+    origin == 3, mask == 4 and regulation period 0-1. A missing context value is ineligible;
+    malformed values raise ValueError. With none of the columns every row is eligible."""
+    keep = np.ones(len(query), bool)
+    for name, value, low, high in CONTEXT:
+        if name in query.columns:
+            v, missing = _integers(query[name], name, allow_missing=True, low=low, high=high)
+            keep &= ~missing & np.isin(v, value)
+    return keep
 
 
 def lineup(model, line, keys, slots=SLOTS):
