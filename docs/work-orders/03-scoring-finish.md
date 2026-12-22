@@ -44,3 +44,59 @@ Focused command with src on PYTHONPATH
 ```text
 python -m unittest discover -s tests -p test_scoring_finish.py
 ```
+
+## Usage
+
+Implemented in `src/pesisresearch/scoring_finish.py`. Public functions:
+
+- `fit(history, cutoff_year, outs_strength=30.0, role_strength=50.0) -> dict` with keys `cutoff_year`, `strengths`, `path`, `global`, `outs`, `role` (tables of alpha, beta, mean, support, successes) and `counts` (rows, future, train, holds, unclassified, unresolved, attempts, successes, failures).
+- `predict(model, query, baseline, enabled=False) -> np.ndarray[float64]`
+- `explain(model, query) -> DataFrame` with alpha, beta, mean, support and fallback `path` (`role`, `outs`, `global` or `baseline`) per query row.
+- `mix(masses, failure_cdf, success_cdf, unchanged_cdf, q) -> (n, 125) CDF`
+
+Rows with `year >= cutoff_year` are removed before any label validation, so malformed or contradictory future rows cannot affect the fit. A success label on a hold or an unclassified row is rejected. `attempt_y=1` with missing `success_y` is counted as `unresolved` and excluded.
+
+Runnable example (from the repository root, `PYTHONPATH=src python example.py`):
+
+```python
+import numpy as np
+import pandas as pd
+from pesisresearch.scoring_finish import fit, predict, explain, mix
+
+# One score, one wound, one ordinary failed attempt and ten holds before 2024.
+history = pd.DataFrame(dict(
+    game_id=range(1, 14), period=0, inning=0, turn=0, appearance=1, origin=3,
+    year=2023, outs=0, slot=[1, 2, 3] + [4] * 10,
+    attempt_y=[1, 1, 1] + [0] * 10,
+    success_y=[1, 0, 0] + [np.nan] * 10,
+))
+model = fit(history, cutoff_year=2024)
+print(round(model["global"]["mean"], 6), model["counts"])
+
+query = pd.DataFrame(dict(outs=[0, 0, 1], slot=[2, 7, 1]))   # unlabeled simulated state
+baseline = np.array([0.6, 0.6, 0.6])
+print(predict(model, query, baseline))                 # disabled: baseline, bit for bit
+print(predict(model, query, baseline, enabled=True).round(6))  # replaced
+print(explain(model, query).path.tolist())
+
+# Four class masses other, hold, failure, success and three conditional atoms.
+def atom(b):
+    c = np.zeros((1, 125)); c[:, b:] = 1; return c
+cdf = mix(np.array([[.2, .3, .3, .2]]), atom(50), atom(100), atom(10), q=0.8)
+p = np.diff(cdf, prepend=0)[0]
+print(p[[10, 50, 100]].round(6))
+```
+
+Output:
+
+```text
+0.375 {'rows': 13, 'future': 0, 'train': 13, 'holds': 10, 'unclassified': 0, 'unresolved': 0, 'attempts': 3, 'successes': 1, 'failures': 2}
+[0.6 0.6 0.6]
+[0.369068 0.371212 0.375   ]
+['role', 'outs', 'global']
+[0.5 0.1 0.4]
+```
+
+Disabling (`enabled=False`, the default) returns the supplied baseline unchanged and needs no model. Replacing (`enabled=True`) uses the (outs, role) posterior, then the outs posterior for an unseen role, then the global rate for unseen outs; a model fitted without any attempts keeps the baseline.
+
+Local integration hook: per simulated lone-third appearance, take the proposal's class masses (other, hold, failure, success) and the conditional failure, success and pooled other+hold CDFs, set `q = predict(model, query, baseline=failure_success_rate, enabled=flag)` and draw the destination with `conditional.choose(mix(...)[i], zeros, 0.0, u)`. With the flag off, or with `q` equal to the original success / (failure + success), `mix` reproduces the parent CDF. Do not substitute the attempt-mode slope from `credit_tables(..., attempt=True)` for a success slope.
