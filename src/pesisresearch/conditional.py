@@ -400,6 +400,7 @@ def turn(
     clock=0,
     late=None,
     finish=None,
+    runner_odds=None,
 ):
     if finish is not None and (totals.shape[1] < 140 or skill is None or tracking is None):
         raise ValueError("Conditional scoring needs tracked audit counters")
@@ -596,9 +597,15 @@ def turn(
             # three disjoint counter ranges leave the engine stream untouched.
             o = state // 8
             old = item
+            target_p = finish[1][slot, o]
+            if runner_odds is not None and 0 < target_p < 1:
+                # The owner before the play, never the batter or a subsequent occupant.
+                multiplier = runner_odds[owners[2]]
+                if multiplier != 1.0:
+                    target_p = target_p / (target_p + (1 - target_p) * multiplier)
             item, tried, scored, fallback = finish_draw(
                 old, base[r, j, state], skill[slot, state], finish[0][r, o],
-                finish[1][slot, o], identity_uniform(key, 150 + appearance),
+                target_p, identity_uniform(key, 150 + appearance),
                 identity_uniform(key, 300 + appearance), identity_uniform(key, 450 + appearance),
             )
             cell = 3 * inning + o
@@ -839,6 +846,8 @@ def games(
     inning_policy=None,
     late=None,
     finish=None,
+    batter_rates=None,
+    runner_odds=None,
 ):
     """Rule 0 archives the original path. Higher levels add order, fourth and rotation.
 
@@ -881,6 +890,16 @@ def games(
         if rule != 6 or width != 1983:
             raise ValueError("Late pressure needs the repeated pair clock")
         width += 9
+    if runner_odds is not None:
+        if (finish is None or runner_odds.shape != (len(theta), 2, 13)
+                or not np.isfinite(runner_odds).all() or np.any(runner_odds <= 0)
+                or np.any(runner_odds[:, :, 12] != 1)):
+            raise ValueError("Invalid runner multipliers")
+    if batter_rates is not None:
+        if (finish is None or batter_rates.shape != (len(theta), 2, 12, 3)
+                or not np.isfinite(batter_rates).all()
+                or np.any(batter_rates < 0) or np.any(batter_rates > 1)):
+            raise ValueError("Invalid batter scoring grid")
     if finish is not None:
         if (width != 133 or matchups is None or rule != 0 or target != 4 or attempt
                 or probs.shape[3] != 6 or not paired):
@@ -968,7 +987,8 @@ def games(
                                 inning_policy,
                                 rule if rule >= 4 else 0,
                                 late,
-                                finish,
+                                finish if batter_rates is None else (finish[0], batter_rates[k, side]),
+                                None if runner_odds is None else runner_odds[k, side],
                             )
                             if side:
                                 j = cursor

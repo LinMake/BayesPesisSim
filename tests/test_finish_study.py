@@ -73,6 +73,21 @@ def sample():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_latest_completed_match_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("0_a", "0_b", "0_c", "0_d", "1_a"):
+                folder = root / ("FinishStudy" + name)
+                folder.mkdir()
+                (folder / "forecasts.csv").touch()
+                if name != "0_d":
+                    (folder / "manifest.json").touch()
+                if name != "0_c":
+                    (folder / "2026_FinishContext.csv").touch()
+            self.assertEqual(study.finish_parent(root, 0), root / "FinishStudy0_b")
+            with self.assertRaises(ValueError):
+                study.finish_parent(root, 2)
+
     def test_conflicts_and_pickoffs_stay_in_frozen_remainder(self):
         tags, records = sample()
         records.loc[0, "labels"] = "paloi kärpäsenä lukkarin toimesta;final=0"
@@ -282,7 +297,7 @@ class MatchTests(unittest.TestCase):
         cls.matches = np.zeros((2, 2, 3, 12, 13))
         cls.tracking = compile_lookup({})
 
-    def simulate(self, q=None, mode=1, offset=0, effects=None):
+    def simulate(self, q=None, mode=1, offset=0, effects=None, batter_rates=None, runner_odds=None):
         self.mode[:] = mode
         return synchronized(
             100,
@@ -295,7 +310,46 @@ class MatchTests(unittest.TestCase):
             tracking=self.tracking,
             offset=offset,
             finish=None if q is None else (self.shares, np.full((12, 3), float(q))),
+            batter_rates=batter_rates,
+            runner_odds=runner_odds,
         )
+
+    def test_runner_grid(self):
+        odds = np.ones((2, 2, 13))
+        grid = np.full((2, 2, 12, 3), .61)
+        neutral = self.simulate(.5, batter_rates=grid, runner_odds=odds)
+        for a, b in zip(neutral, self.simulate(.5, batter_rates=grid)):
+            np.testing.assert_array_equal(a, b)
+        odds[0, 0, :12] = 1e-10
+        odds[1, 1, :12] = 1e10
+        result, counters = self.simulate(.5, batter_rates=grid, runner_odds=odds)
+        self.assertGreater(result[0, 1], neutral[0][0, 1])
+        self.assertLess(result[1, 2], neutral[0][1, 2])
+        np.testing.assert_array_equal(counters[..., 134], neutral[1][..., 134])
+        odds[..., 12] = 2.
+        with self.assertRaises(ValueError):
+            self.simulate(.5, runner_odds=odds)
+
+    def test_runner_offsets_ignore_future(self):
+        d = study.classify(*sample())
+        before = study.runner_models(d, 2024)
+        d.loc[d.year >= 2024, "success_y"] = 1
+        after = study.runner_models(d, 2024)
+        for name in before:
+            np.testing.assert_array_equal(before[name]["delta"], after[name]["delta"])
+
+    def test_batter_side_alignment_and_neutral_fallback(self):
+        grid = np.full((2, 2, 12, 3), 0.53)
+        for parent, neutral in zip(self.simulate(.53), self.simulate(.53, batter_rates=grid)):
+            np.testing.assert_array_equal(parent, neutral)
+        grid[:] = 0
+        grid[0, 0] = grid[1, 1] = 1
+        scores, slots = self.simulate(.53, batter_rates=grid)
+        np.testing.assert_array_equal(scores[:, 1:3], [[8, 0], [0, 8]])
+        self.assertTrue((slots[..., 134].sum(2) == 8).all())
+        grid[0, 0, 0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            self.simulate(.53, batter_rates=grid)
 
     def test_disabled_and_audited_baseline_are_bit_identical(self):
         scores, slots = self.simulate()
