@@ -179,6 +179,8 @@ def _regulation(frame):
             if (v < 0).any():
                 raise ValueError(f"{c}: negative values")
             ok &= v <= top
+    if "appearance" in frame:
+        ok &= _integers(frame["appearance"], "appearance") >= 1
     return ok
 
 
@@ -405,7 +407,7 @@ def predict(model, query, baseline, enabled=False):
 
     baseline is the parent probability per query row. Context columns are optional and gated
     independently: a row whose supplied origin is not 3, mask not 4, period above 1 or inning
-    above 3 keeps its exact baseline; absent context columns do not restrict (pitcher/opp-only
+    above 3 or appearance below 1 keeps its exact baseline; absent context columns do not restrict (pitcher/opp-only
     queries are valid). Disabled, without a model, for zero total effect, for boundary
     baselines (0 or 1) and for ineligible rows the exact baseline value is returned as float64. Otherwise
     expit(logit(baseline) + sum of known deltas); unknown or missing IDs contribute zero.

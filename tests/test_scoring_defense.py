@@ -517,6 +517,14 @@ class DefenseReviewTests(unittest.TestCase):
         pd.testing.assert_frame_equal(sd.effects(sd.fit(h, 2025)),
                                       sd.effects(sd.fit(pd.concat([h, future]), 2025)))
 
+    def test_invalid_query_appearance_keeps_parent(self):
+        m = sd.fit(crossed(), 2025)
+        q = pd.DataFrame(dict(pitcher=[1, 1, 1], opp=[1, 1, 1], appearance=[0, -1, 1]))
+        base = np.array([.5, .5, .5])
+        p = sd.predict(m, q, base, True)
+        np.testing.assert_array_equal(p[:2], base[:2])
+        self.assertNotEqual(p[2], base[2])
+
     def test_extreme_prior_precision_rejected(self):
         for value in [1e-200, 1e200, "0.2", float("inf")]:
             with self.subTest(value=value), self.assertRaises(ValueError):
