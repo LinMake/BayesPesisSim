@@ -465,6 +465,64 @@ class ScopeRegressionTests(unittest.TestCase):
         np.testing.assert_array_equal(sd.predict(m, self.Q.assign(period=[-1]), [0.5]), [0.5])
 
 
+class DefenseReviewTests(unittest.TestCase):
+    def test_common_rows_and_missing_partner(self):
+        h = crossed()
+        h["pitcher"] = h.pitcher.astype("Int64")
+        h["opp"] = h.opp.astype("Int64")
+        h.loc[0, "pitcher"] = pd.NA
+        h.loc[1, "opp"] = pd.NA
+        common = h.dropna(subset=["pitcher", "opp"])
+        self.assertEqual([sd.fit(h, 2025, mode=m)["n"] for m in sd.MODES], [79, 79, 78])
+        for mode in sd.MODES:
+            fit = sd.fit(common, 2025, mode=mode)
+            self.assertEqual(fit["n"], 78)
+            q = common.iloc[:3]
+            base = np.array([.31, .49, .73])
+            shift = sum(np.array([delta(fit, field, entity) for entity in q[field]])
+                        for field in fit["fields"])
+            np.testing.assert_allclose(sd.predict(fit, q, base, True),
+                                       expit(logit(base) + shift), atol=1e-14)
+            np.testing.assert_array_equal(sd.predict(fit, q, base), base)
+
+    def test_nested_pitchers_prior_anchor(self):
+        h = rows([(1, 7, 20, 15), (2, 7, 20, 12), (3, 8, 20, 4)])
+        m = sd.fit(h, 2025, pitcher_sd=.2, team_sd=.4)
+        self.assertEqual(m["single_partner"], {"pitcher": 3, "opp": 1})
+        self.assertAlmostEqual(delta(m, "opp", 7) / .4**2,
+                               (delta(m, "pitcher", 1) + delta(m, "pitcher", 2)) / .2**2,
+                               places=7)
+        self.assertAlmostEqual(delta(m, "opp", 8) / .4**2,
+                               delta(m, "pitcher", 3) / .2**2, places=7)
+
+    def test_exact_key_validation(self):
+        h = crossed()
+        for field, value in [("game_id", 0), ("game_id", -1), ("game_id", "1"),
+                             ("game_id", True), ("game_id", 1.5),
+                             ("turn", "1"), ("origin", True), ("period", "0")]:
+            with self.subTest(field=field, value=value):
+                bad = h.assign(**{field: h[field].astype(object)})
+                bad.loc[0, field] = value
+                with self.assertRaises(ValueError):
+                    sd.fit(bad, 2025)
+        duplicate = pd.concat([h, h.iloc[:1].assign(period="0")])
+        with self.assertRaises(ValueError):
+            sd.fit(duplicate, 2025)
+        large = h.iloc[:2].assign(game_id=[2**62 + 1, 2**62 + 2])
+        self.assertEqual(sd.fit(large, 2025)["n"], 2)
+
+    def test_future_dtype_promotion_preserves_valid_float_ids(self):
+        h = crossed().assign(pitcher=lambda d: d.pitcher.astype(float))
+        future = h.iloc[:1].assign(year=2025, pitcher="malformed", success_y=0)
+        pd.testing.assert_frame_equal(sd.effects(sd.fit(h, 2025)),
+                                      sd.effects(sd.fit(pd.concat([h, future]), 2025)))
+
+    def test_extreme_prior_precision_rejected(self):
+        for value in [1e-200, 1e200, "0.2", float("inf")]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                sd.fit(crossed(), 2025, pitcher_sd=value)
+
+
 class DocumentationTests(unittest.TestCase):
     def test_usage_example_runs(self):
         text = DOC.read_text(encoding="utf-8")

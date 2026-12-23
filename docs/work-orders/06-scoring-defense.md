@@ -63,9 +63,9 @@ Fields are `pitcher` and `opp` (defending team); mode `"team"` fits field `opp`.
 
 At prediction any known component is added and unknown or missing IDs add zero. Context columns are optional and gated independently: if the query supplies `origin`, `mask`, `period` or `inning`, a row with origin ≠ 3, mask ≠ 4, period > 1 or inning > 3 keeps its exact baseline, whether or not the other context columns are present. A pitcher/opp-only query is treated as in scope.
 
-Estimation is hierarchical MAP, not posterior sampling: damped Newton on the summed Bernoulli log likelihood with offset `logit(baseline_p)` plus `sum(b^2) / (2 SD^2)`, no global intercept and no centring. A fit raises `ValueError` if the largest absolute gradient stays above `GTOL = 1e-8` after 100 steps. The model reports `converged`, `iterations`, `gradient`, `objective` and `prior_sd`. `sd` is `1 / sqrt(diag(penalised curvature))` at the mode. This is exact Laplace in single-field modes and labelled `diagonal_laplace` in joint mode, where it ignores the pitcher-team correlation.
+Estimation is hierarchical MAP, not posterior sampling: damped Newton on the summed Bernoulli log likelihood with offset `logit(baseline_p)` minus `sum(b^2) / (2 SD^2)`, no global intercept and no centring. A fit raises `ValueError` if the largest absolute gradient stays above `GTOL = 1e-8` after 100 steps. The model reports `converged`, `iterations`, `gradient`, `objective` and `prior_sd`. `sd` is `1 / sqrt(diag(penalised curvature))` at the mode. This is exact Laplace in single-field modes and labelled `diagonal_laplace` in joint mode, where it ignores the pitcher-team correlation.
 
-Sign: positive `delta` raises the offense's scoring probability. For a prevention display use `-delta`. A pitcher who always faces batters with one team behind him is separated from that defense only by the priors. The two increments split as `pitcher_sd^2 : team_sd^2`. `partners` and `model["single_partner"]` flag such levels. If a `team` or `offense` (batting team) column is supplied, rows with `opp` equal to it are rejected as a home/away inversion.
+Sign: positive `delta` raises the offense's scoring probability. For a prevention display use `-delta`. A disconnected one-pitcher/one-team pair splits its total increment as `pitcher_sd^2 : team_sd^2`. For a team with multiple nested pitchers, the likelihood identifies only the pitcher-team sums, not the separate effects; the team increment divided by its prior variance equals the sum of its pitchers’ increments divided by their prior variance. Even with crossed pitchers, a component-wide shift from opposing team effects to pitcher effects leaves the likelihood unchanged; the priors anchor that shift. `partners` and `model["single_partner"]` flag such levels. If a `team` or `offense` (batting team) column is supplied, rows with `opp` equal to it are rejected as a home/away inversion.
 
 Run from the repository root with `src` on `PYTHONPATH`. `tests/test_scoring_defense.py` executes this block.
 
@@ -111,3 +111,102 @@ joint     opp          2 40    24  0.1147 0.1694       0.2         2 diagonal_la
 ```
 
 These are synthetic fixtures and make no claim about historical model improvement.
+
+
+## Review against main 86a8841: M4 defense experiment (historical pending)
+
+The main-tree driver `pesisresearch.finish_study` already fits M3a as M1 context plus the
+starting runner, with no batter increment. It does not expose a defense CLI or fitted defense
+grid. Do not edit that driver on this PR. Local reviewer owns integration.
+
+### Common population and contrasts
+
+For each target season Y=2023–2026, keep the exact M3a confirmed-attempt cohort from
+`finish_study.classify`: original tag and runner-record agreement, regulation, no continuation,
+linked actors, usable evidence, no pickoff, and resolved success. Preserve its censoring exclusions.
+Left-join projected defensive identities by the canonical appearance key D, validating one-to-one
+cardinality and the batting/defending team mapping. Both historical and simulated IDs denote the
+opposing pitcher and canonical defending team, not batting team or a season-series number. If
+pitcher assignment is not known before the appearance, record it as missing; never backfill from
+a later lineup or from a scoring event. Keep all original match fixtures, even if a defensive
+identity is missing.
+
+Build chronological parent probabilities before joining labels to the defense fit:
+2021 uses .5 (cold start); for later training season S use M1 rates fit strictly before S
+(`finish_study.fold`) plus the M3a runner effect from `runner_models(past, S)[RUNNER]`,
+applied once with `scoring_runner.predict` to the historical starting runner. Do not use
+M3b/batter offsets, a runner's eventual destination, or in-sample M3a probabilities fit through
+Y-1 for earlier seasons. In a target-season simulation use the same parent as M3a, including its
+pre-match baseline and runner state. The defense model cannot verify the provenance of injected
+offsets; the reviewer must record source dates and assert cutoff invariance.
+
+Primary isolation: fit **all three** modes on the identical eligible training rows with both IDs
+known. Report native-coverage fits as secondary sensitivity only, because the single-field
+modes naturally retain rows with the other ID missing. Compare event predictions on the same
+confirmed held-out rows with both IDs known and also on the entire parent cohort (explicit
+missing/unseen fallback; do not silently drop fixtures). Report exclusion counts per fold,
+number of distinct pitcher and team IDs, partner counts, supported/unseen/missing IDs, and
+joint single-partner counts. Partner counts are descriptive, not proof of identification.
+
+| Arm | Offset | Enabled effect |
+|---|---|---|
+| M3a | M1 + runner | none |
+| M4p | same M3a | pitcher |
+| M4t | same M3a | defending team |
+| M4j | same M3a | simultaneous pitcher + team |
+
+Example using the crossed synthetic history in the preceding block:
+```python
+common = history.dropna(subset=["pitcher", "opp"])
+q = pd.DataFrame(dict(pitcher=[1], opp=[1]))
+for mode in ("pitcher", "team", "joint"):
+    fit = sd.fit(common, 2025, mode=mode)
+    print(mode, fit["n"], sd.predict(fit, q, [.4], enabled=True))
+    np.testing.assert_array_equal(sd.predict(fit, q, [.4]), [.4])
+```
+For a local fold substitute the chronological training frame, use the same projected query
+and parent probability in each arm, and write effect/support reports before simulating. Positive
+delta means more offensive scoring. Apply the defense shift to the conditional success
+probability exactly once, **after** the existing attempt choice, using the existing RNG draw.
+Do not act on holds, unknown outcomes, non-lone-third states or non-regulation.
+Keep both attempt/parity switches off. In joint mode never add a previously fitted pitcher-only
+increment or an absolute player probability. Preserve existing baseline team/pitcher influences
+in other transitions; this is a residual success effect, not a second application of those
+baseline influences. Effects conditional on attempts are associations, not causal player skills.
+
+### Reproduce the local parent and validation
+
+From a disposable checkout of main with this PR's three files applied (never overwrite
+private configuration or generated files), use the existing Python 3.10 project environment:
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+python -m unittest discover -s tests -p test_scoring_defense.py -v
+python -m unittest discover -s tests
+# Only if the pinned parent snapshots are not already complete:
+foreach ($k in 0,1,2,3) {
+    python -m pesisresearch.finish_study --matches --enable-success --stream $k
+    python -m pesisresearch.finish_study --matches --enable-success --batter --stream $k
+    python -m pesisresearch.finish_study --matches --enable-success --batter --runners --stream $k
+}
+python scripts/compare_batter.py --runners
+python scripts/runner_summary.py
+```
+
+These are existing M3a reproduction commands, **not an M4 driver**. Follow
+`docs/studies/finish-study.md` and `docs/studies/player-scoring.md` for private prerequisites;
+verify exit codes and reuse pinned original parent manifests rather than selecting a newer
+archive. A local extension of the simulator is required to run the four arms. Match all 900
+fixtures, 10,000 trials each and streams 0–3 with seed 42 and 40M stream offsets. Verify exact
+disabled probability, raw-score and counter parity before enabling any arm. Compare M4p/M4t/M4j
+to M3a and TrackRun2, and M4j to each single effect, with same streams and fixtures. Average
+within fixture before scoring, use paired match-day intervals, report log loss, Brier, AUC,
+accuracy, calibration and worst season. Then repeat original structural and 442-priced-match
+historical checks; report missing strata and exposure, do not select by retrospective profit.
+The prior SDs are fixed at .20/.20 for the primary contrast; a different scale is a separate
+sensitivity, not data-driven tuning. Joint diagonal SDs are not full marginal SDs; uncertainty
+propagation is separate work (#28). All historical checks remain pending.
+
+The #27 rotation-exposure PR is independent; its observed/simulated comparison requires
+per-appearance trace rows or equivalent validated flow counters, not aggregate slot CSVs.
+Do not invent missing turns or edit that branch under the current #26-only work order.

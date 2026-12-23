@@ -25,9 +25,12 @@ joint mode it ignores the pitcher-team correlation and is labelled "diagonal_lap
 Sign: positive delta raises the offense's scoring probability. For a run-prevention display of
 a pitcher or defense use -delta.
 
-Identifiability: the joint likelihood only sees b_pitcher + b_opp on each row. A pitcher who
-always throws for one team is separated from that defense purely by the priors: the two MAP
-increments split in the ratio pitcher_sd^2 : team_sd^2. `partners` (unique partners per level)
+Identifiability: the joint likelihood only sees b_pitcher + b_opp on each row. In a disconnected
+one-pitcher/one-team component the two MAP increments split in the ratio
+pitcher_sd^2 : team_sd^2. More generally the likelihood is invariant to adding a constant
+to all pitchers and subtracting it from all teams in each connected component; the priors
+anchor that shift. With pitchers nested within teams, only their combined effects are
+identified by the likelihood. `partners` (unique partners per level)
 and `single_partner` (levels with only one partner) flag this. The joint fit is one penalised
 objective over both blocks; it is never stacked on a pitcher-only baseline. Effects are
 associations with scoring among confirmed attempts, including selection into attempts.
@@ -67,7 +70,8 @@ def _ids(values, name):
     """Validate an ID column. Returns (int64 ids with 0 where missing, missing mask).
 
     IDs are positive integers or explicitly missing (None, NaN, pd.NA). Integer, nullable
-    integer and object columns of Python/NumPy ints are exact. float64 is accepted only for
+    integer and object columns of Python/NumPy ints are exact. Float64 scalars in object
+    columns follow the same rule as float64 columns. float64 is accepted only for
     integral values below 2**53; float32, booleans, strings and non-positive values raise.
     """
     s = pd.Series(values).reset_index(drop=True)
@@ -91,10 +95,15 @@ def _ids(values, name):
     elif dtype == object:
         out = []
         for x in present:
-            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)):
+            if isinstance(x, (float, np.float64)) and not isinstance(x, np.float32):
+                # Appending malformed future rows can promote an otherwise valid float64
+                # column to object. Retain the same exact-integer rule after the cutoff.
+                if not np.isfinite(x) or x != np.floor(x) or abs(x) >= EXACT:
+                    raise ValueError(f"{name}: non-integral or inexact float ID {x!r}")
+            elif isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)):
                 raise ValueError(f"{name}: malformed ID {x!r}")
-            if int(x) > INT64_MAX:
-                raise ValueError(f"{name}: ID exceeds int64")
+            if int(x) <= 0 or int(x) > INT64_MAX:
+                raise ValueError(f"{name}: ID must be positive and within int64")
             out.append(int(x))
         vals = np.array(out, dtype=np.int64)
     else:
@@ -124,16 +133,28 @@ def _binary(values, name):
 
 def _integers(values, name):
     """Non-missing integer-valued column as int64 (years, origin, mask)."""
-    s = pd.Series(values).reset_index(drop=True)
-    if s.isna().any() or pd.api.types.is_bool_dtype(s.dtype):
-        raise ValueError(f"{name}: missing or boolean values")
-    try:
-        v = s.astype("float64").to_numpy()
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"{name}: malformed values") from error
-    if not (np.isfinite(v).all() and (v == np.floor(v)).all()):
-        raise ValueError(f"{name}: non-integer values")
-    return v.astype(np.int64)
+    # Validate exact integer values without converting large
+    # integers to float or accepting numeric strings / mixed booleans.
+    series = pd.Series(values).reset_index(drop=True)
+    if series.isna().any():
+        raise ValueError(f"{name}: missing values")
+    out = []
+    for value in series:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name}: boolean values")
+        if isinstance(value, (float, np.float64)) and not isinstance(value, np.float32):
+            if not np.isfinite(value) or value != np.floor(value) or abs(value) >= EXACT:
+                raise ValueError(f"{name}: non-integer or inexact float values")
+        elif not isinstance(value, (int, np.integer)):
+            raise ValueError(f"{name}: malformed integer values")
+        integer = int(value)
+        if not -INT64_MAX - 1 <= integer <= INT64_MAX:
+            raise ValueError(f"{name}: integer exceeds int64")
+        out.append(integer)
+    # Reject low precision numeric columns before iteration converts their scalars.
+    if pd.api.types.is_float_dtype(series.dtype) and str(series.dtype) not in ("float64", "Float64"):
+        raise ValueError(f"{name}: inexact float dtype")
+    return np.array(out, dtype=np.int64)
 
 
 def _inversion(frame, opp, missing):
@@ -204,13 +225,22 @@ def _newton(x, y, offset, precision):
     p = expit(offset + x @ theta)
     curvature = np.asarray((x.T @ sparse.diags(p * (1 - p)) @ x).diagonal()).ravel() + precision
     gradient = float(np.abs(grad).max(initial=0.0))
+    if (not np.isfinite(theta).all() or not np.isfinite(curvature).all()
+            or (curvature <= 0).any() or not np.isfinite(value)
+            or not np.isfinite(gradient) or gradient > GTOL):
+        raise ValueError("MAP fit did not converge to finite estimates")
     return theta, curvature, dict(iterations=it, gradient=gradient, objective=value)
 
 
 def _check_scale(value, name):
-    if isinstance(value, (bool, np.bool_)) or not np.isfinite(value) or value <= 0:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise ValueError(f"{name} must be a finite positive prior SD")
-    return float(value)
+    value = float(value)
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        precision = np.float64(value) ** -2
+    if not np.isfinite(value) or value <= 0 or not np.isfinite(precision) or precision <= 0:
+        raise ValueError(f"{name} must have finite positive prior SD and precision")
+    return value
 
 
 def fit(history, cutoff_year, mode="joint", pitcher_sd=0.20, team_sd=0.20):
@@ -243,9 +273,15 @@ def fit(history, cutoff_year, mode="joint", pitcher_sd=0.20, team_sd=0.20):
     past = year < int(cutoff_year)
     h = history.iloc[np.flatnonzero(past)].reset_index(drop=True)
     counts = dict(rows=len(history), post_cutoff=int((~past).sum()), past=len(h))
-    if h[D].isna().any().any():
+    game_ids, missing = _ids(h["game_id"], "game_id")
+    if missing.any():
         raise ValueError("Missing appearance key values")
-    if h.duplicated(D).any():
+    # Canonicalize all key components before checking uniqueness. Numeric strings
+    # are malformed, and exact int/float representations denote the same event.
+    keys = pd.DataFrame({"game_id": game_ids, **{
+        c: _integers(h[c], c) for c in D if c != "game_id"
+    }})
+    if keys.duplicated(D).any():
         raise ValueError("Duplicate training appearance keys D")
     if (_integers(h["appearance"], "appearance") < 1).any():
         raise ValueError("appearance numbers must be positive")
@@ -298,7 +334,7 @@ def fit(history, cutoff_year, mode="joint", pitcher_sd=0.20, team_sd=0.20):
         v = ids[c][0][rows]
         levels, index = np.unique(v, return_inverse=True)
         model["levels"][c] = levels.astype(np.int64)
-        blocks.append(np.full(len(levels), scales[c] ** -2.0))
+        blocks.append(np.full(len(levels), np.float64(scales[c]) ** -2.0))
         cols.append(offset + index)
         offset += len(levels)
     if not len(rows):
