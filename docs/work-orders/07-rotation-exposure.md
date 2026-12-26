@@ -203,3 +203,78 @@ $env:PYTHONPATH = (Resolve-Path .\src).Path
 python -m unittest discover -s tests -p test_rotation_exposure.py -v
 python -m unittest discover -s tests
 ```
+
+### Optional appearance-level reply audit (issue #30 follow-up)
+
+The separate diagnostic module `pesisresearch.reply_continuations` implements
+the appearance-5 versus appearances-6–8 comparison. It does not change
+`compare`, the simulator, or any model switch.
+
+Input: raw appearance rows (same columns as `rotation_exposure.trace`) plus
+integer `margin` = batting-side score minus opponent score **before** the play.
+Pass the full half, including earlier appearances and the final record. The
+adapter must use inning index 3 and turn index 1 for fourth-inning replies,
+state 17 for two outs + first only. An optional `event_reason` can retain
+independently verified observed runner/batter out or double-haavoittui evidence.
+Never set that label from the successor mask or simulator terminal state alone.
+The trace's `third_out` means outs + made >= 3, not verified historical identity.
+
+Run from the pinned #27 checkout (PowerShell; input/output paths remain local):
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+python -m unittest discover -s tests -p test_reply_continuations.py -v
+python -m unittest discover -s tests -p test_rotation_exposure.py -v
+python -m unittest discover -s tests
+```
+
+Local integration example (call from the existing trace adapter, with private
+`raw_rows` already loaded):
+
+```python
+from pesisresearch.reply_continuations import entries, standardized, followup
+
+# Verify the fixture/draw manifest BEFORE filtering: exactly the same pinned
+# 898 games and four 32-draw streams, plus observed draw zero. Use distinct
+# source labels for separate streams and a common matched fixture panel.
+x = entries(raw_rows)
+sources = ["observed", *sorted(set(raw_rows.source) - {"observed"})]
+rates, cells = standardized(x, sources=sources)
+later, later_cells = followup(x, sources=sources)
+# Finer year sensitivity, or use left instead of regular to include jokers:
+rates_year, cells_year = standardized(
+    x, strata=("year", "appearance", "slot", "regular", "margin"), sources=sources
+)
+# Caller keeps independent event evidence for adjudication, not classification.
+if "event_reason" in x:
+    evidence = x[x.source.eq("observed")].groupby(
+        ["appearance", "category", "event_reason"], dropna=False
+    ).size()
+```
+
+Both tables use exact appearance, exact batting slot (including jokers),
+remaining regular capacity after skips, and exact margin by default. Choose
+any coarser margin grouping deliberately in the adapter and report the mapping.
+Both windows are summarized independently, retaining exact appearance within
+6–8. Cells without all requested sources are not assigned a zero outcome
+rate. The rates are scaled to the *matched* observed count, not the complete
+reference count, with both counts and raw model denominators reported.
+Earlier terminal, winning, rotation exhaustion, unresolved and quarantined
+outcomes are separate from empty-base continuations. The latter requires an
+actual non-scoring successor in the same half. No runner-out or double
+haavoittui identity is inferred. The immediate categories sum to one on
+shared support, including unknown/quarantined outcomes.
+
+The follow-up table compares remaining runs and appearances after the target
+play, conditional on realized first-and-second or empty continuation;
+no complete follow-up means no estimate. It standardizes complete-case means
+to observed state/category frequencies only where all sources contain at
+least one complete follow-up. Both all and complete denominators are returned;
+censoring can bias complete-case means, so inspect coverage before using them.
+A winning reply or rotation exhaustion is an actual end of the played half,
+not a counterfactual uncensored scoring opportunity. Entries within a half
+can overlap. Compare streams and bootstrap match dates through the local
+adapter, not independent entry rows. This is diagnostic estimation, not a
+causal or predictive adjustment. Do not select or promote a model solely from
+these comparisons. Private trace results, pinned full tests and historical
+validation remain pending.
