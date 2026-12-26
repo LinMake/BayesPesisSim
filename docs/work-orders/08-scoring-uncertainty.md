@@ -254,3 +254,85 @@ variation.
 All historical and full pinned-environment checks remain pending. The separate
 #27 structural diagnostics must not be changed by this experiment. No production
 default or simulator file is changed by this PR.
+
+## Round 4: isolated M3a-U match adapter and historical CLI
+
+The runner-only adapter is now implemented without changing `conditional.py`,
+`second.py`, or any existing simulator default. The branch includes the
+current main at bdac1e3 to test the actual M3a interface. The previous section's
+requirement for a draw-indexed engine extension is satisfied instead by grouping
+**complete** paired matches in an isolated adapter. For M3a (rule 0), each
+replication reseeds the engine and identity counter with the absolute fixture
+trial seed. A call to `conditional.games(R, first + k*D*R + d*R, ...)` on just
+fixture k therefore uses the exact original seed subrange, and holds the
+runner's sampled odds table constant for all R paths. No random calls are
+added inside a match, no old MAP is stacked on the sample, and no new control
+flow is introduced into the engine. This is deliberately not a general
+adapter for later rotation rules, which use local replication parity.
+The adapter only accepts the current M3a keyword subset.
+
+`runner_uncertainty.prepare` validates the fixture IDs, lineups, effect table
+and schedule, computes fixture-keyed total runner logit samples, then uses
+the existing `exp(-delta)` lookup with unknown owner 12 exactly one. It
+rejects other effect fields; M4 defense and pitcher uncertainty remain
+separate future experiments. It reports known lineup slots (not a guarantee
+of known owners at each simulated attempt). `simulate` checks the supplied
+parent odds exactly before running. Off or zero scale calls the original
+`second.synchronized` and returns its arrays unchanged. Optional
+`map_diagnostics=True` additionally groups the static paths to get row
+means, asserts exact five-column score parity and counter parity within
+floating accumulation tolerance, and still returns the original MAP arrays.
+Active grouped scores reconstruct integer counts before dividing by the full
+trial budget. Counters can differ at roundoff scale because sums are regrouped.
+The grouped method calls the existing engine D times per fixture, so measure
+runtime locally; it may be slower than a future compiled outer-index extension.
+
+The historical CLI uses the unchanged `finish_study.simulate` path through a
+scoped hook, verifies the named archived M3a effects and annual forecasts,
+uses the same fixture order, prior folds and runner identity rules, and
+records the immutable parent/inputs in a new local Snapshot. It aborts on
+mismatched archived parent effects, scores, tracking input hashes or
+odds/settings. A private pinned archive layout may need local adjustment;
+the driver was not executed against private files. It writes MAP, scale .5
+and scale 1 forecasts, structure and settlement outputs, and per-fixture
+outer-draw integer win counts with conditional summary statistics.
+`conditional_summary` calculates within-inner MC variance from binomial
+counts as p*(1-p)/(R-1); it equals the binary-matrix formula in
+`scoring_uncertainty.summarize`. The outer sample variance is noisy;
+neither the quantiles nor the truncated difference are credible intervals.
+
+### Local commands (pinned Python 3.10 environment)
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+python -m unittest discover -s tests -p test_scoring_uncertainty.py -v
+python -m unittest discover -s tests -p test_runner_uncertainty.py -v
+python -m unittest discover -s tests -p test_finish_study.py -v
+python -m unittest discover -s tests
+
+# Substitute the four explicit RunnerFinishN snapshot directory names
+# recorded in the existing RunnerComparison manifest (not arbitrary latest).
+$parents = @("RunnerFinish0_PINNED", "RunnerFinish1_PINNED", "RunnerFinish2_PINNED", "RunnerFinish3_PINNED")
+foreach ($k in 0,1,2,3) {
+    python -m pesisresearch.runner_uncertainty_study --parent $parents[$k] --stream $k --outer 100 --inner 100 --uncertainty-seed 842
+}
+# Substitute the four completed RunnerUncertaintyN snapshot names printed above.
+python -m pesisresearch.runner_uncertainty_study --compare RunnerUncertainty0_PINNED RunnerUncertainty1_PINNED RunnerUncertainty2_PINNED RunnerUncertainty3_PINNED
+```
+
+All four streams must share the same schedule and 900 fixtures. The comparison
+averages fixture probabilities before metrics and settlement and retains
+per-stream metrics, paired date intervals and per-stream settlement. The
+MAP arm incurs both a static replay and a grouped replay; together with the
+two uncertainty scales this is 144 million match paths across four streams.
+The grouped MAP decomposition is useful for estimating the Monte Carlo floor.
+Record the wall time and complete-case coverage, and repeat the variance
+diagnostic with larger inner replication on a predeclared subset before
+interpreting the variance. Inference is retrospective; a keyed sample is not
+a coherent posterior season sample. Do not select by bankroll. Private
+historical validation, compiled-engine parity, and timing remain pending.
+
+The new adapter tests use a deterministic fake paired backend for seed and
+group invariance and have an additional compiled-engine test using the
+existing synthetic M3a fixture. That test must pass in the pinned local
+environment before accepting any historical run.
