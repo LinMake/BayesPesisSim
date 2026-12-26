@@ -25,7 +25,58 @@ def pinned_input(out, meta, name, prefix):
     return out.source(path)
 
 
-def run(parent_name, stream, outer=100, inner=100, uncertainty_seed=842):
+def _prices(required):
+    odds = ROOT / "data/odds.csv"
+    if required and not odds.is_file():
+        raise ValueError("Missing data/odds.csv for priced validation")
+    return odds
+
+
+def _comparison(out, name):
+    folder = study.ROOT / name
+    if folder.parent != study.ROOT or not folder.name.startswith("RunnerComparison_"):
+        raise ValueError("Expected an explicit frozen RunnerComparison snapshot")
+    out.source(folder / "manifest.json")
+    cfg = manifest(folder)["config"]["research"]
+    if cfg["experiment"] != "RunnerComparison":
+        raise ValueError("Wrong comparison experiment")
+    out.config["research"]["comparison"] = folder.name
+    return cfg["snapshots"]
+
+
+def _parent(out, pins, stream, name, child=None):
+    labels = [n for n in pins if n.startswith(f"RunnerFinish{stream}_")]
+    if labels != [name] or pins[name]["stream"] != stream:
+        raise ValueError("Unexpected frozen parent or stream")
+    folder = study.ROOT / name
+    if folder.parent != study.ROOT:
+        raise ValueError("Invalid parent path")
+    path = folder / "manifest.json"
+    expected = pins[name]["manifest_sha256"]
+    if digest(path) != expected:
+        raise ValueError("Changed frozen parent manifest")
+    if child is not None:
+        recorded = [(n, h) for n, h in dependencies(child, "manifest.json")
+                    if n.startswith("RunnerFinish")]
+        if recorded != [(name, expected)]:
+            raise ValueError("Missing or mismatched recorded parent hash")
+    out.source(path)
+    return folder
+
+
+def _code(meta):
+    files = {path.replace(chr(92), "/"): h for path, h in meta["code"].items()}
+    required = ("scoring_uncertainty", "runner_uncertainty", "runner_uncertainty_study",
+                "conditional", "second", "finish_study")
+    for module in required:
+        key = f"src/pesisresearch/{module}.py"
+        if files.get(key) != digest(ROOT / key):
+            raise ValueError(f"Missing or incompatible code fingerprint for {module}")
+    return {k: v for k, v in files.items() if k.startswith("src/")}
+
+
+def run(parent_name, stream, outer=100, inner=100, uncertainty_seed=842, *,
+        comparison=None, require_odds=False):
     """Run one frozen M3a stream, keeping all outputs and private inputs local."""
     if outer * inner != study.TRIALS:
         raise ValueError("outer * inner must equal the frozen 10,000 trials")
@@ -38,6 +89,12 @@ def run(parent_name, stream, outer=100, inner=100, uncertainty_seed=842):
             or cfg["simulation_seed"] != 42 or cfg["evaluation_years"] != list(study.YEARS)):
         raise ValueError("Parent simulation configuration mismatch")
     out = Snapshot(f"RunnerUncertainty{stream}")
+    if comparison:
+        _parent(out, _comparison(out, comparison), stream, parent.name)
+    odds = _prices(require_odds)
+    out.config["betting"]["support"] = [0]
+    if odds.is_file():
+        check_ledger(meta, out.config, digest(odds))
     out.source(parent / "manifest.json")
     arms = [study.RUNNER, "FinishRunnerU05", "FinishRunnerU1"]
     models = [study.CONTROL, *arms]
@@ -81,7 +138,10 @@ def run(parent_name, stream, outer=100, inner=100, uncertainty_seed=842):
     cfg["tracking"] = tracker.out.folder.name
     saved_forecasts = pd.read_csv(out.source(verified(parent, meta, "forecasts.csv")),
                                   float_precision="round_trip").set_index("game_id")
-    if not saved_forecasts.index.equals(g.index):
+    if (not saved_forecasts.index.equals(g.index)
+            or not pd.to_datetime(saved_forecasts.day).equals(pd.to_datetime(g.day))
+            or not saved_forecasts.result.eq(g.result).all()
+            or not saved_forecasts.year.eq(g.year).all()):
         raise ValueError("Parent forecasts fixture order mismatch")
     g[study.CONTROL] = saved_forecasts[study.CONTROL]
     if not g[study.CONTROL].between(0, 1).all():
@@ -112,6 +172,7 @@ def run(parent_name, stream, outer=100, inner=100, uncertainty_seed=842):
         grid = np.broadcast_to(rates, (*tracker.ids.shape, 3)).copy()
         archive = out.source(verified(parent, meta, f"{year}_{study.RUNNER}.csv"))
         for name, scale in zip(arms, (0.0, .5, 1.0)):
+            print("Starting", stream, year, name, flush=True)
             plan = uncertainty.prepare(effects, fixtures.index, tracker.ids, outer=outer,
                                        inner=inner, stream=stream, seed=uncertainty_seed,
                                        enabled=scale != 0, scale=scale)
@@ -136,6 +197,7 @@ def run(parent_name, stream, outer=100, inner=100, uncertainty_seed=842):
                 raise ValueError("Expected exactly one paired engine call")
             prob = captured[0]
             np.testing.assert_allclose(result.prob, prob.mean(1), atol=1e-14, rtol=0)
+            print("Completed", stream, year, name, flush=True)
             result.to_csv(out.folder / f"{year}_{name}.csv")
             g.loc[fixtures.index, name] = result.prob
             checks.append(counters.assign(year=year, model=name, inning=counters.index // 3,
@@ -169,7 +231,7 @@ def run(parent_name, stream, outer=100, inner=100, uncertainty_seed=842):
                "Conditional row-mean quantiles include Monte Carlo noise. " + note)
 
 
-def compare(stream_names):
+def compare(stream_names, comparison, *, require_odds=False):
     """Average probabilities only after verifying all four immutable stream outputs."""
     models = [study.CONTROL, study.RUNNER, "FinishRunnerU05", "FinishRunnerU1"]
     out = Snapshot("RunnerUncertaintyComparison")
@@ -177,8 +239,9 @@ def compare(stream_names):
     cfg.update(experiment="RunnerUncertaintyComparison", reference=study.RUNNER, methods=models)
     out.config["betting"]["support"] = [0]
     runs, differences, metrics, ledgers = [], [], [], []
-    odds = ROOT / "data/odds.csv"
-    schedule = None
+    odds = _prices(require_odds)
+    pins = _comparison(out, comparison)
+    schedule = code = None
     for k, name in enumerate(stream_names):
         folder = study.ROOT / name
         if folder.parent != study.ROOT or not folder.name.startswith(f"RunnerUncertainty{k}_"):
@@ -186,10 +249,24 @@ def compare(stream_names):
         meta = manifest(folder)
         out.source(folder / "manifest.json")
         settings = meta["config"]["research"]
+        parent = _parent(out, pins, k, settings["parent"], meta)
+        current = _code(meta)
+        if code is not None and current != code:
+            raise ValueError("Different simulation code across streams")
+        code = current
+        if settings.get("comparison") is not None:
+            recorded = [(n, h) for n, h in dependencies(meta, "manifest.json")
+                        if n.startswith("RunnerComparison_")]
+            if (settings["comparison"] != comparison or
+                    recorded != [(comparison, digest(study.ROOT / comparison / "manifest.json"))]):
+                raise ValueError("Different frozen comparison")
         signature = tuple(settings[key] for key in ("outer", "inner", "uncertainty_seed"))
         if schedule is None:
             schedule = signature
         if (signature != schedule or settings["trials"] != 10000
+                or settings["outer"] * settings["inner"] != settings["trials"]
+                or settings["experiment"] != "RunnerUncertainty"
+                or settings["reference"] != study.RUNNER
                 or settings["match_offset"] != k * 40_000_000
                 or settings["simulation_seed"] != 42
                 or settings["evaluation_years"] != list(study.YEARS)
@@ -200,6 +277,11 @@ def compare(stream_names):
                             "game_id", verify_integrity=True)
         if len(f) != 900 or not f[models].apply(lambda x: x.between(0, 1).all()).all():
             raise ValueError("Invalid uncertainty forecasts")
+        baseline = pd.read_csv(out.source(verified(parent, manifest(parent), "forecasts.csv")),
+                               parse_dates=["day"], float_precision="round_trip").set_index(
+                                   "game_id", verify_integrity=True)
+        cols = ["day", "year", "result", study.CONTROL, study.RUNNER]
+        pd.testing.assert_frame_equal(f[cols], baseline[cols], check_exact=True)
         if runs:
             pd.testing.assert_frame_equal(f.drop(columns=models), runs[0].drop(columns=models))
         runs.append(f)
@@ -231,6 +313,8 @@ def compare(stream_names):
 
 def main():
     parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--comparison", help="Frozen RunnerComparison snapshot, required for pooling")
+    parser.add_argument("--require-odds", action="store_true", help="Fail early without prices")
     parser.add_argument("--parent", help="Pinned RunnerFinishN snapshot directory name")
     parser.add_argument("--stream", type=int, choices=range(4))
     parser.add_argument("--compare", nargs=4, metavar="SNAPSHOT",
@@ -242,11 +326,14 @@ def main():
     if args.compare:
         if args.parent is not None or args.stream is not None:
             parser.error("--compare is separate from --parent/--stream")
-        compare(args.compare)
+        if not args.comparison:
+            parser.error("--compare requires --comparison")
+        compare(args.compare, args.comparison, require_odds=args.require_odds)
     else:
         if args.parent is None or args.stream is None:
             parser.error("Provide --parent and --stream, or --compare")
-        run(args.parent, args.stream, args.outer, args.inner, args.uncertainty_seed)
+        run(args.parent, args.stream, args.outer, args.inner, args.uncertainty_seed,
+            comparison=args.comparison, require_odds=args.require_odds)
 
 
 if __name__ == "__main__":

@@ -312,13 +312,16 @@ python -m unittest discover -s tests
 
 # Substitute the four explicit RunnerFinishN snapshot directory names
 # recorded in the existing RunnerComparison manifest (not arbitrary latest).
+$comparison = "RunnerComparison_PINNED"
 $parents = @("RunnerFinish0_PINNED", "RunnerFinish1_PINNED", "RunnerFinish2_PINNED", "RunnerFinish3_PINNED")
 foreach ($k in 0,1,2,3) {
-    python -m pesisresearch.runner_uncertainty_study --parent $parents[$k] --stream $k --outer 100 --inner 100 --uncertainty-seed 842
+    python -m pesisresearch.runner_uncertainty_study --comparison $comparison --require-odds --parent $parents[$k] --stream $k --outer 100 --inner 100 --uncertainty-seed 842
 }
 # Substitute the four completed RunnerUncertaintyN snapshot names printed above.
-python -m pesisresearch.runner_uncertainty_study --compare RunnerUncertainty0_PINNED RunnerUncertainty1_PINNED RunnerUncertainty2_PINNED RunnerUncertainty3_PINNED
+python -m pesisresearch.runner_uncertainty_study --comparison $comparison --require-odds --compare RunnerUncertainty0_PINNED RunnerUncertainty1_PINNED RunnerUncertainty2_PINNED RunnerUncertainty3_PINNED
 ```
+
+Use the same frozen RunnerComparison folder name throughout. Pooling checks the parent manifest hashes, archived control forecasts, and source fingerprints. The priced workflow checks for local odds before simulating. Omit --require-odds only for forecast-only work.
 
 All four streams must share the same schedule and 900 fixtures. The comparison
 averages fixture probabilities before metrics and settlement and retains
