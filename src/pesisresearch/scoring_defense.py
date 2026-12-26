@@ -118,16 +118,17 @@ def _ids(values, name):
 def _binary(values, name):
     """0/1 label (bool or numeric) with NaN where explicitly missing; anything else raises."""
     s = pd.Series(values).reset_index(drop=True)
-    if s.dtype == object and s.map(lambda x: isinstance(x, (str, bytes))).any():
-        raise ValueError(f"{name}: string labels")
     missing = s.isna().to_numpy(bool)
-    try:
-        v = s.astype("float64").to_numpy()
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"{name}: malformed labels") from error
-    v[missing] = np.nan
-    if not np.isin(v[~missing], [0.0, 1.0]).all():
-        raise ValueError(f"{name}: labels must be 0, 1 or missing")
+    # Later rows can promote a nullable column to object before the cutoff.
+    # Convert only the known past labels and reject lossy complex conversions.
+    known = s[~missing]
+    for value in known:
+        if not isinstance(value, (bool, np.bool_, int, np.integer, float, np.floating)):
+            raise ValueError(f"{name}: malformed labels")
+        if value not in (0, 1):
+            raise ValueError(f"{name}: labels must be 0, 1 or missing")
+    v = np.full(len(s), np.nan)
+    v[~missing] = known.to_numpy(dtype=np.float64)
     return v
 
 
@@ -283,6 +284,8 @@ def fit(history, cutoff_year, mode="joint", pitcher_sd=0.20, team_sd=0.20):
     keys = pd.DataFrame({"game_id": game_ids, **{
         c: _integers(h[c], c) for c in D if c != "game_id"
     }})
+    if not keys["turn"].isin([0, 1]).all():
+        raise ValueError("turn must be 0 or 1")
     if keys.duplicated(D).any():
         raise ValueError("Duplicate training appearance keys D")
     if (_integers(h["appearance"], "appearance") < 1).any():

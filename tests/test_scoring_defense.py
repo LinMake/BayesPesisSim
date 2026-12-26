@@ -41,6 +41,29 @@ def delta(model, field, entity):
 
 
 class AcceptanceTests(unittest.TestCase):
+    def test_nullable_history_unchanged_by_future_object_labels(self):
+        for col in ("success_y", "attempt_y"):
+            with self.subTest(col=col):
+                h = rows([(1, 2, 2, 1)])
+                h["success_y"] = pd.array([1, pd.NA], dtype="Int64")
+                if col == "attempt_y":
+                    h[col] = pd.array([1, pd.NA], dtype="Int64")
+                expected = sd.fit(h, 2025)
+                future = rows([(1, 2, 1, 0)], year=2026, start=3)
+                future[col] = "bad"
+                actual = sd.fit(pd.concat([h, future], ignore_index=True), 2025)
+                self.assertEqual(actual["exclusions"]["unknown"], 1)
+                self.assertEqual(actual["exclusions"]["used"], 1)
+                pd.testing.assert_frame_equal(
+                    sd.effects(actual), sd.effects(expected), check_exact=True
+                )
+
+    def test_invalid_turn_and_complex_labels(self):
+        h = rows([(1, 2, 1, 1)])
+        for col, value in (("turn", -1), ("turn", 2), ("success_y", 1+3j), ("attempt_y", 1+2j)):
+            with self.subTest(col=col, value=value), self.assertRaises(ValueError):
+                sd.fit(h.assign(**{col: value}), 2025)
+
     def test_crossed_design_orders_pitchers_and_teams(self):
         h = crossed()
         for mode in sd.MODES:
