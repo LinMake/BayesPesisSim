@@ -21,8 +21,8 @@ probability inside (0, 1), composes several players by addition and leaves the b
 unchanged when all increments are zero. Sampling probabilities directly would need clipping.
 
 Determinism. A draw is a pure function of (seed, game_id, draw_id, field code, entity_id):
-a SplitMix64 hash chain (the same finalizer as `conditional.splitmix`, with a domain tag so it
-cannot coincide with `conditional.identity_key` streams) gives 53 uniform bits, mapped to a
+a SplitMix64 hash chain (the same finalizer as `conditional.splitmix`, with a domain tag to
+separate its namespace from `conditional.identity_key` streams) gives 53 uniform bits, mapped to a
 standard normal by the exact inverse CDF. No Python `hash`, global RNG, Generator, thread ID
 or iteration order is involved, so results do not change when unrelated entities are added,
 draws are reordered or the work is split into chunks. The match seed sequence (for example
@@ -38,7 +38,8 @@ Field codes: batter=0, runner=1, pitcher=2, opp=3. Keys are ordered by (code, en
 Identifiers. Entity IDs are parsed exactly, value by value, never through a float array, so
 adjacent large IDs (2**53 and 2**53 + 1) stay distinct. Accepted: Python/NumPy integers
 (including pandas nullable Int64/UInt64 values), decimal digit strings such as "101", and
-integral floats below 2**53 (an integer column upcast by NaN). Rejected with ValueError:
+integral float64 values below 2**53 (an integer column upcast by NaN).
+Non-missing nonzero low-precision float IDs are rejected; use integer columns. Rejected with ValueError:
 booleans, fractions, non-finite floats, integral floats at or above 2**53 (they may already have
 aliased a neighbouring ID), malformed strings, other objects, negative values and values at or
 above 2**63. `table` and `gather` share this parser; `table` additionally rejects missing values
@@ -46,7 +47,7 @@ and 0.
 
 Missing policy. A true missing ID (None, NaN, pd.NA, pd.NaT) or the sentinel 0 is "no
 player" and always contributes zero under either policy. A valid ID absent from the effects
-table contributes zero, the exposure-weighted training average of the MAP fit, under
+table contributes zero, a neutral increment relative to the supplied parent, under
 `missing="zero"`; `gather(..., missing="raise")` turns it into an error instead. Invalid IDs
 raise under either policy.
 """
@@ -110,6 +111,8 @@ def _entity_id(value, where):
     if isinstance(value, numbers.Integral):
         parsed = int(value)
     elif isinstance(value, (float, np.floating)):
+        if isinstance(value, np.floating) and value.dtype.itemsize < 8 and value != 0:
+            raise ValueError(f"{where}: low-precision float ID; use an integer column")
         if not np.isfinite(value) or value % 1 != 0:
             raise ValueError(f"{where}: ID must be an integer, got {value!r}")
         if abs(value) >= _EXACT_FLOAT:
@@ -130,31 +133,49 @@ def _entity_id(value, where):
 
 def _entity_ids(column, name):
     """Parse a Series of IDs element-wise (no float round-trip). Missing -> None."""
+    if pd.api.types.is_float_dtype(column.dtype) and str(column.dtype) not in ("float64", "Float64"):
+        if (column.notna() & column.ne(0)).any():
+            raise ValueError(f"{name}: low-precision float ID column; use an integer column")
     return [_entity_id(v, f"{name}[{i}]") for i, v in enumerate(column.tolist())]
 
 
-def _draw_ids(draw_ids):
-    raw = np.asarray(draw_ids)
+def _integer_vector(values, name, positive=False):
+    """Validate original scalars before NumPy can coerce mixed bool/int or large IDs."""
+    raw = np.asarray(values, dtype=object)
     if raw.ndim != 1:
-        raise ValueError("draw_ids must be one-dimensional")
-    if raw.size and (raw.dtype.kind not in "iu" or raw.dtype == bool):
-        raise ValueError("draw_ids must be integers")
-    ids = np.array([_integer(v, "draw_id") for v in raw.tolist()], dtype=np.uint64)
+        raise ValueError(f"{name} must be one-dimensional")
+    return np.array([_integer(v, name, positive=positive) for v in raw], dtype=np.uint64)
+
+
+def _draw_ids(draw_ids):
+    ids = _integer_vector(draw_ids, "draw_id")
     if len(np.unique(ids)) != len(ids):
         raise ValueError("Duplicate draw_ids")
     return ids
 
 
 def _scale(scale):
-    if isinstance(scale, (bool, np.bool_)):
-        raise ValueError("scale must be a number")
+    if isinstance(scale, (bool, np.bool_)) or not isinstance(scale, numbers.Real):
+        raise ValueError("scale must be a real number")
     try:
         scale = float(scale)
-    except (TypeError, ValueError):
-        raise ValueError(f"scale must be a number, got {scale!r}") from None
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"scale must be a finite real number, got {scale!r}") from None
     if not np.isfinite(scale) or scale < 0:
         raise ValueError(f"scale must be finite and non-negative, got {scale}")
     return scale
+
+
+def _real_array(values, name):
+    """Reject complex values before float conversion; never discard imaginary parts."""
+    raw = np.asarray(values)
+    if np.iscomplexobj(raw) or (raw.dtype == object and any(
+            isinstance(v, (complex, np.complexfloating)) for v in raw.flat)):
+        raise ValueError(f"{name} must be real")
+    try:
+        return np.asarray(values, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be numeric") from None
 
 
 def table(effects):
@@ -164,18 +185,20 @@ def table(effects):
     missing, zero or invalid IDs (see module docstring), duplicate keys, nonfinite delta or
     negative/nonfinite sd.
     """
+    if not effects.columns.is_unique:
+        raise ValueError("Duplicate effect column names")
     missing = [c for c in COLUMNS if c not in effects.columns]
     if missing:
         raise ValueError(f"Missing effect columns: {missing}")
     frame = effects[COLUMNS].copy()
     if not frame.field.isin(FIELDS).all():
-        raise ValueError(f"Unknown fields: {sorted(set(frame.field) - set(FIELDS))}")
+        raise ValueError("Unknown or missing effect field")
     ids = _entity_ids(frame.entity_id, "entity_id")
     if any(v is None or v == 0 for v in ids):
         raise ValueError("entity_id must be positive integers, not missing or 0")
     frame["entity_id"] = np.array(ids, dtype=np.int64)
     for column in ("delta", "sd"):
-        frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
+        frame[column] = _real_array(frame[column], column)
     if not np.isfinite(frame.delta.to_numpy()).all():
         raise ValueError("delta must be finite")
     sd = frame.sd.to_numpy()
@@ -196,9 +219,11 @@ def normals(seed, game_id, draw_ids, codes, entity_ids, batch=None):
     seed = _integer(seed, "seed")
     game_id = _integer(game_id, "game_id", positive=True)
     draws = _draw_ids(draw_ids)
-    codes = np.asarray(codes, dtype=np.uint64)
-    entities = np.asarray(entity_ids, dtype=np.uint64)
-    batch = BATCH if batch is None else int(batch)
+    codes = _integer_vector(codes, "field code")
+    entities = _integer_vector(entity_ids, "entity_id", positive=True)
+    if len(codes) != len(entities) or (codes >= len(FIELDS)).any():
+        raise ValueError("codes and entity_ids must align and use known field codes")
+    batch = _integer(BATCH if batch is None else batch, "batch", positive=True)
     out = np.empty((len(draws), len(codes)))
     if out.size == 0:
         return out
@@ -211,6 +236,9 @@ def normals(seed, game_id, draw_ids, codes, entity_ids, batch=None):
             for j in range(0, len(codes), cols):
                 k = _mix(_mix(h, codes[None, j : j + cols]), entities[None, j : j + cols])
                 u = ((k >> np.uint64(11)).astype(np.float64) + 0.5) / 9007199254740992.0
+                # The highest midpoint rounds to 1 in binary64. Preserve ordinary
+                # keyed draws and explicitly stay within the open uniform interval.
+                u = np.minimum(u, np.nextafter(1.0, 0.0))
                 out[i : i + rows, j : j + cols] = ndtri(u)
     return out
 
@@ -224,6 +252,8 @@ def sample(effects, game_id, draw_ids, seed, enabled=False, scale=1.0):
     numbers are generated. Otherwise values are delta + scale * sd * z with keyed normals z;
     columns with sd == 0 stay exactly delta. Inputs are not mutated.
     """
+    if not isinstance(enabled, (bool, np.bool_)):
+        raise ValueError("enabled must be boolean")
     frame = table(effects)
     scale = _scale(scale)
     draws = _draw_ids(draw_ids)
@@ -237,9 +267,16 @@ def sample(effects, game_id, draw_ids, seed, enabled=False, scale=1.0):
     sd = frame.sd.to_numpy(np.float64)
     live = np.flatnonzero(sd > 0)
     if live.size:
+        with np.errstate(over="ignore", invalid="ignore"):
+            spread = scale * sd[live]
+        if not np.isfinite(spread).all():
+            raise ValueError("Scaled SD must be finite")
         z = normals(seed, game_id, draws, frame.code.to_numpy()[live],
                     frame.entity_id.to_numpy()[live])
-        values[:, live] = delta[live] + scale * sd[live] * z
+        with np.errstate(over="ignore", invalid="ignore"):
+            values[:, live] = delta[live] + spread * z
+        if not np.isfinite(values[:, live]).all():
+            raise ValueError("Sampled increments must be finite")
     return keys, values
 
 
@@ -255,7 +292,9 @@ def gather(ordered_keys, values, rows, fields=FIELDS, missing="zero"):
     """
     if missing not in ("zero", "raise"):
         raise ValueError("missing must be 'zero' or 'raise'")
-    values = np.asarray(values, dtype=np.float64)
+    values = _real_array(values, "sampled values")
+    if not np.isfinite(values).all():
+        raise ValueError("Sampled values must be finite")
     if values.ndim != 2 or values.shape[1] != len(ordered_keys):
         raise ValueError("values must have shape (n_draws, len(ordered_keys))")
     lookup = {}
@@ -268,6 +307,13 @@ def gather(ordered_keys, values, rows, fields=FIELDS, missing="zero"):
         if (field, entity) in lookup:
             raise ValueError(f"Duplicate key in ordered_keys: {(field, entity)}")
         lookup[(field, entity)] = i
+    fields = tuple(fields)
+    if any(field not in FIELDS for field in fields):
+        raise ValueError("Unknown requested field")
+    if len(set(fields)) != len(fields):
+        raise ValueError("Duplicate requested fields would apply an effect twice")
+    if not rows.columns.is_unique:
+        raise ValueError("Duplicate query column names")
     for field in fields:
         if field not in CODES:
             raise ValueError(f"Unknown field {field!r}")
@@ -294,10 +340,14 @@ def apply(baseline, gathered_deltas):
     baseline excludes the same effects and broadcasts against gathered_deltas.sum(-1).
     Endpoints 0 and 1 are returned exactly; a zero total returns the baseline unchanged.
     """
-    p = np.asarray(baseline, dtype=np.float64)
+    p = _real_array(baseline, "baseline")
     if not np.isfinite(p).all() or (p < 0).any() or (p > 1).any():
         raise ValueError("baseline must lie in [0, 1]")
-    total = np.asarray(gathered_deltas, dtype=np.float64).sum(axis=-1)
+    increments = _real_array(gathered_deltas, "increments")
+    if increments.ndim == 0 or not np.isfinite(increments).all():
+        raise ValueError("increments need a finite last (field) axis")
+    with np.errstate(over="ignore", invalid="ignore"):
+        total = increments.sum(axis=-1)
     if not np.isfinite(total).all():
         raise ValueError("increments must be finite")
     p, total = np.broadcast_arrays(p, total)
@@ -319,15 +369,14 @@ def summarize(probabilities, outcomes):
     variance is NaN and every quantile equals the single probability. With R == 1 the
     within-draw variance is NaN. Quantiles of individual binary wins are never reported.
     """
-    p = np.asarray(probabilities, dtype=np.float64)
-    y = np.asarray(outcomes)
+    p = _real_array(probabilities, "probabilities")
+    y = _real_array(outcomes, "outcomes")
     if p.ndim != 1 or p.size == 0:
         raise ValueError("probabilities must be a non-empty vector")
     if not np.isfinite(p).all() or (p < 0).any() or (p > 1).any():
         raise ValueError("probabilities must lie in [0, 1]")
     if y.ndim != 2 or y.shape[0] != p.size or y.shape[1] == 0:
         raise ValueError("outcomes must be a (draws, replications) matrix matching probabilities")
-    y = y.astype(np.float64)
     if not np.isin(y, (0.0, 1.0)).all():
         raise ValueError("outcomes must be binary")
     d, r = y.shape

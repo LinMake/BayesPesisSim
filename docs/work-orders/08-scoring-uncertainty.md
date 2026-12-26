@@ -57,7 +57,7 @@ Module `pesisresearch.scoring_uncertainty`. Field codes: batter=0, runner=1, pit
 
 Notes:
 - **Identifiers (round 2):** `table` and `gather` parse IDs value by value, never through a float array, so adjacent large IDs such as 2**53 and 2**53 + 1 stay distinct.
-  - Accepted: integers (NumPy, Python, pandas nullable `Int64`/`UInt64`), decimal digit strings (`"101"`), and integral floats below 2**53.
+  - Accepted: integers (NumPy, Python, pandas nullable `Int64`/`UInt64`), decimal digit strings (`"101"`), and integral float64 values below 2**53. Nonzero low-precision float IDs are rejected; an already-rounded float32 cannot recover the original player.
   - Rejected with `ValueError`: booleans, fractions (`1.9` is no longer truncated to 1), non-finite floats, floats at or above 2**53, malformed strings (`"abc"`, `"1.5"`, `""`, `"-7"`), other objects, negatives and values at or above 2**63.
   - `table` also rejects missing values and 0. `gather` validates every requested column before any lookup, and also validates `ordered_keys` (known field, positive ID, no duplicates).
   - The random stream is unchanged.
@@ -126,3 +126,131 @@ uncertainty {'n_draws': 50, 'n_inner': 500, 'mean': 0.5071, 'q05': 0.2375, 'q50'
 ```
 
 Rows 1 and 3 share batter 101's value in each draw, and the unknown batter 404 contributes zero. The MAP arm's `between_var` (.0004) is pure match Monte Carlo noise, comparable to `within_mc_var`. These are toy synthetic numbers, not evidence about the model.
+
+
+## Review against main bdac1e3: opt-in historical uncertainty protocol
+
+This revision keeps the existing public signatures and ordinary keyed streams. Regression
+checks prevent mixed boolean/integer draw IDs from being silently coerced, malformed public
+normal-generator keys and batch sizes, duplicate fields/columns, low-precision ID aliasing,
+complex-valued inputs, accidental non-boolean activation and nonfinite sampled effects. The
+largest 53-bit midpoint can round to exactly 1; clamp only that endpoint to the next
+representable value below 1 before the inverse CDF. All other uniform-to-normal mappings
+are unchanged. Domain separation is a construction, not a proof of collision-free hashes.
+A zero or absent identity remains a neutral increment relative to the parent, not a
+claim that an unobserved player has no uncertainty.
+
+### Parent, estimand and comparisons
+
+Keep the frozen TrackRun2 control. Main's `finish_study.runner_models(...)[RUNNER]`
+(M3a) fits the runner residual after M1. Its `scoring_runner.effects(model)` exports field,
+entity_id, delta and sd in the required units (plus support and prior metadata). Start with
+**M3a MAP vs M3a-U**, varying the runner effect only, with the original eligible
+confirmed-attempt cohort, preseason fit cutoff, and M1 transition/attempt/owner rules.
+Use the local M4t adapter only as a separate exploratory comparison: first vary its defense
+term while holding the runner at MAP, then vary both as a separate sensitivity.
+Keep M4p/M4j as optional secondary arms; do not promote them based on conditional
+event or historical bankroll results. Use the already-fitted fold-specific effect tables;
+do not re-estimate effects using target-season games. Restrict each effects frame to the
+fields actually present in that parent and unique (field, entity_id) pairs. Never stack
+separately fitted defense arms or apply the same MAP twice.
+
+The primary sampler is independent diagonal Gaussian around the fitted MAP, using
+the curvature SDs, not an exact Bayesian posterior. A joint pitcher-team fit supplies
+inverse diagonal curvature rather than marginal SDs; the joint covariance is especially
+important for nested pitchers and defenses. As a sensitivity, compare scales 0, .5 and 1
+with identical normal keys and match seeds. These are predeclared approximations,
+not tuned hyperparameters. No uncertainty for unfitted IDs; report that limitation plus the
+support fraction, number of sampled levels and counts of unknown or missing identities
+per fold. A draw keyed by game is a separate approximate marginal predictive world for
+that fixture; it is **not** a coherent posterior season draw shared by the same player
+across fixtures. Do not compute a season-wide parameter-risk or bankroll credible
+interval from these independent per-fixture draws.
+
+### Local adapter and deterministic paired schedule
+
+Current main `finish_study.simulate` sends the M1 grid and M3a runner lookup to
+`second.synchronized` and `conditional.games`. The latter currently takes a
+fixture/side-specific static `runner_odds` array with 13 owners including unknown.
+It needs a draw-indexed extension locally (not in this PR). Where the engine accepts
+a scoring attempt, use the sampled runner's **total** logit increment in place of its
+MAP increment (the existing runner-odds multiplier is exp(-delta); unknown owner
+must remain 1). Do not sample anew at an appearance, enter a draw in another
+transition, change the existing decision, or use labels or final lineups at inference.
+For a defense sensitivity use the projected opponent identity and the analogous
+conditional success grid or per-draw offset. If parent p already includes the MAP term,
+apply only sampled-minus-MAP perturbation; if parent p excludes it, apply the
+sampled total once. Off/scale-zero must take the original static MAP path to avoid any
+round-off or RNG changes.
+
+Use a rectangular D=100 outer x R=100 inner schedule (10,000 match paths per
+fixture/stream as in #30) as an initial paired test. Within a stream, for absolute
+trial index r in [0,10000), hold one player-effect sample fixed for all R consecutive
+inner paths with outer index d=r//R. Pass draw_id=stream*D+d to sample with
+a fixed, separately recorded uncertainty seed (e.g. 842). Do not use the same
+draw ID on all four streams or reset it when chunking. Draw selection must be
+independent of the realized game path. Use canonical game_id, not fixture array
+index, for the parameter key. The match seed for fixture index k is still
+100000000 + stream*40000000 + (year-2023)*10000000 + k*10000 + r,
+as defined by the main engine. Preserve fixture order and the full trial stride when
+running batches. Do not call synchronized with a shorter trial count and assume the
+same seeds. The identity substream and original match seed schedule remain unchanged.
+
+Synthetic example of the adapter's keyed effect lookup (no simulator):
+```python
+import numpy as np
+import pandas as pd
+from pesisresearch.scoring_uncertainty import sample, gather, apply
+
+fold_effects = pd.DataFrame(dict(field=["runner"], entity_id=[101], delta=[.2], sd=[.3]))
+keys, map_values = sample(fold_effects, 77, [0, 1], 842)
+_, sampled = sample(fold_effects, 77, [0, 1], 842, enabled=True)
+rows = pd.DataFrame(dict(runner=[101, 101, 0]))
+m = gather(keys, map_values, rows, ["runner"])
+u = gather(keys, sampled, rows, ["runner"])
+p0 = np.array([.4, .4, .4])  # excludes runner
+np.testing.assert_array_equal(u[:, 0], u[:, 1])
+np.testing.assert_array_equal(u[:, 2], 0.)
+np.testing.assert_allclose(apply(p0, u), apply(apply(p0, m), u-m), atol=1e-15)
+```
+
+Local prerequisite commands (PowerShell, from checkout with this PR applied to the
+current main in a disposable worktree):
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+python -m unittest discover -s tests -p test_scoring_uncertainty.py -v
+python -m unittest discover -s tests
+# Only if original pinned M3a snapshots are unavailable:
+foreach ($k in 0,1,2,3) {
+    python -m pesisresearch.finish_study --matches --enable-success --stream $k
+    python -m pesisresearch.finish_study --matches --enable-success --batter --stream $k
+    python -m pesisresearch.finish_study --matches --enable-success --batter --runners --stream $k
+}
+python scripts/compare_batter.py --runners
+```
+The commands reproduce the existing MAP parents, not an uncertainty driver.
+Use pinned parent input hashes, original 900 fixtures across 2023–26 and historical
+2025–26 prices. Verify byte-identical inactive, scale-zero scores, counters and
+forecast arrays for every season; verify repeatability and whole fixture versus chunk
+execution with the same keys (compare within identical numerical environment).
+Run MAP and M3a-U on all four streams, comparing pooled and per-year log loss,
+Brier, accuracy, AUC, calibration, paired match-date intervals, and score/opportunity
+diagnostics. Average predictions within fixture first. Use the existing historical
+442-priced-match grid as a secondary descriptive comparison, not model selection.
+
+For each fixture/stream collect a D x R binary outcome matrix and the conditional
+probability estimates (row means); call summarize. When row means are used,
+between_var includes within-row Monte Carlo noise. Report both raw between_var and
+within_mc_var, and optionally max(0, between_var - within_mc_var) as a noisy
+method-of-moments variance diagnostic (not a guaranteed unbiased truncated
+estimate). The 5/50/95 quantiles of finite-R row means also include inner Monte Carlo
+noise. For a prespecified subset of fixtures repeat at higher R with independent
+inner seed ranges and report stability; do not claim credible intervals from noisy
+row means or quantiles of binary wins. One draw or one inner replication leaves
+the respective variance unidentified (NaN). The frozen MAP comparison should show
+between-draw variance comparable to inner Monte Carlo variance, not parameter
+variation.
+
+All historical and full pinned-environment checks remain pending. The separate
+#27 structural diagnostics must not be changed by this experiment. No production
+default or simulator file is changed by this PR.

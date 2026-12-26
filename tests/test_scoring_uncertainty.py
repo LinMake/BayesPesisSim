@@ -311,6 +311,100 @@ def toy_match(p_score, match_seed, reps):
     return (home > away).astype(int)
 
 
+class UncertaintyReviewTests(unittest.TestCase):
+    def test_draw_ids_validated_before_coercion(self):
+        for ids in ([False, 2], [1, True], [np.uint64(2**63 - 1), -1],
+                    np.array([1.0, 2.0]), [1, pd.NA]):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                sample(effects(), 1, ids, 1, True)
+        ids = [2**53, 2**53 + 1, 2**63 - 1]
+        _, v = sample(effects(), 1, ids, 1, True)
+        self.assertFalse(np.array_equal(v[0], v[1]))
+        _, shuffled = sample(effects(), 1, pd.array(ids[::-1], dtype="Int64"), 1, True)
+        np.testing.assert_array_equal(v[::-1], shuffled)
+
+    def test_hash_endpoints_are_finite(self):
+        # Force the two extreme uint64 hash values, including the top midpoint
+        # that used to round to u=1 and yield an infinite normal.
+        for value in (0, 2**64 - 1):
+            with mock.patch.object(su, "_mix", side_effect=lambda h, x: np.full(
+                    np.broadcast_shapes(np.shape(h), np.shape(x)), np.uint64(value))):
+                z = normals(1, 1, [0], [0], [1])
+            self.assertTrue(np.isfinite(z).all())
+            self.assertEqual(np.sign(z.item()), -1 if value == 0 else 1)
+
+    def test_public_normals_rejects_bad_keys_or_batch(self):
+        for codes, ids, batch in [([0], [1, 2], 1), ([4], [1], 1), ([-1], [1], 1),
+                                  ([True], [1], 1), ([0], [0], 1), ([0], [1.5], 1),
+                                  ([0], [1], 0), ([0], [1], 1.5), ([0], [1], True)]:
+            with self.subTest(codes=codes, ids=ids, batch=batch), self.assertRaises(ValueError):
+                normals(1, 1, [0], codes, ids, batch=batch)
+
+    def test_duplicate_fields_and_columns_rejected(self):
+        keys = (("batter", 1),)
+        rows = pd.DataFrame(dict(batter=[1]))
+        for fields in (["batter", "batter"], iter(["batter", "batter"])):
+            with self.assertRaisesRegex(ValueError, "Duplicate requested fields"):
+                gather(keys, [[.4]], rows, fields)
+        with self.assertRaises(ValueError):
+            gather(keys, [[.4]], pd.concat([rows, rows], axis=1), ["batter"])
+        with self.assertRaises(ValueError):
+            sample(pd.concat([effects(), effects()[["delta"]]], axis=1), 1, [0], 1)
+
+    def test_low_precision_ids_never_alias(self):
+        keys = (("batter", 2**24),)
+        for column in (pd.Series([2**24+1], dtype=np.float32),
+                       pd.Series([np.float32(2**24+1)], dtype=object),
+                       pd.Series([2**24+1], dtype="Float32")):
+            with self.assertRaises(ValueError):
+                gather(keys, [[.4]], pd.DataFrame(dict(batter=column)), ["batter"])
+            e = pd.DataFrame(dict(field=["batter"], entity_id=column, delta=[.4], sd=[0.]))
+            with self.assertRaises(ValueError):
+                sample(e, 1, [0], 1)
+        g = gather(keys, [[.4]], pd.DataFrame(dict(batter=pd.Series([pd.NA, 0], dtype="Float32"))),
+                   ["batter"])
+        np.testing.assert_array_equal(g, 0.)
+
+    def test_nonfinite_samples_and_accidental_activation_rejected(self):
+        e = effects().assign(sd=1e308)
+        with self.assertRaisesRegex(ValueError, "Scaled SD"):
+            sample(e, 1, [0], 1, enabled=True, scale=10.)
+        with mock.patch.object(su, "normals", return_value=np.full((1, len(e)), 2.0)):
+            with self.assertRaisesRegex(ValueError, "Sampled increments"):
+                sample(e, 1, [0], 1, enabled=True)
+        for scale in ("1", True, [1]):
+            with self.assertRaises(ValueError):
+                sample(e, 1, [0], 1, scale=scale)
+        with self.assertRaises(ValueError):
+            sample(e, 1, [0], 1, enabled="False")
+        with self.assertRaises(ValueError):
+            gather((("batter", 1),), [[np.inf]], pd.DataFrame(dict(batter=[1])), ["batter"])
+        # Disabled and scale zero still preserve finite MAP values even if SD is huge.
+        _, a = sample(e, 1, [0], 1)
+        _, b = sample(e, 1, [0], 1, enabled=True, scale=0.)
+        np.testing.assert_array_equal(a, b)
+
+    def test_complex_numbers_and_malformed_fields_rejected(self):
+        for column in ("delta", "sd"):
+            with self.assertRaises(ValueError):
+                sample(effects().assign(**{column: 1+2j}), 1, [0], 1)
+        with self.assertRaises(ValueError):
+            sample(effects().assign(field=[None, "bad", "batter", "opp", "runner", "batter"]),
+                   1, [0], 1)
+        with self.assertRaises(ValueError):
+            apply(.5, [1+2j])
+        with self.assertRaises(ValueError):
+            apply(.5+2j, [0])
+        with self.assertRaises(ValueError):
+            apply(.5, 0)
+        with self.assertRaises(ValueError):
+            gather((("batter", 1),), [[.4+2j]], pd.DataFrame(dict(batter=[1])), ["batter"])
+        with self.assertRaises(ValueError):
+            summarize([.5], [[1+2j, 0]])
+        with self.assertRaises(ValueError):
+            summarize([.5+2j], [[1, 0]])
+
+
 class PairedExampleTests(unittest.TestCase):
     def test_paired_map_versus_uncertainty(self):
         e = pd.DataFrame(dict(field=["batter", "pitcher"], entity_id=[101, 101],
