@@ -23,6 +23,7 @@ MOVES = ["step", "jump", "reset"]
 CONTRADICTIONS = ["after_third", "after_exhaustion", "outs", "overrun",
                   "repeat_joker", "skip_conflict"]
 COMPONENTS = ["started", "reset_up", "reset_land"] + PRECEDENCE + ["jump"]
+HALF_STRATA = ("year", "period", "inning", "turn")
 _BOUNDS = dict(period=(0, 1), inning=(0, 3), turn=(0, 1), slot=(1, 12), outs=(0, 2),
                s=(0, 23), runs=(0, 4), made=(0, 3), draw=(0, None), appearance=(1, None),
                game_id=(1, None))
@@ -194,9 +195,9 @@ def trace(rows):
     return t
 
 
-def _flows(t):
-    """Transitions between depths per source/year/inning, with START=13 for half starts."""
-    group = ["source", "year", "inning"]
+def _flows(t, by=("year", "inning")):
+    """Transitions between depths within half-level strata, START=13 for half starts."""
+    group = ["source"] + list(by)
     halves = t.drop_duplicates(["source", "draw"] + HALF)
     usable = t[~t.quarantined]
     entered = usable.drop_duplicates(["source", "draw"] + HALF)
@@ -350,11 +351,18 @@ def compare(trace, reference="observed", by=("inning",)):
     matched fixtures missing from, or extra in, each source draw, with ``referenced``
     False for an extra half whose ``by`` stratum has no reference halves. Such strata
     have no denominator and are excluded from contrast (no NaN or zero rows), so a
-    comparison is only reported where it is defined. Raises ValueError when no game_id
-    is shared by every (source, draw).
+    comparison is only reported where it is defined. A source with no starts in any
+    referenced stratum contributes zero entries there (not an undefined denominator).
+    The by argument may contain distinct half-constant fields year, period, inning and turn.
+    Appearance-level states such as outs or prior runs need separate rate tables,
+    not this half-entry accounting identity. Raises ValueError when no game_id
+    is shared by every (source, draw), when matched fixture years disagree, or on
+    unsupported grouping fields.
     """
     t = trace
-    by = list(by)
+    by = [by] if isinstance(by, str) else list(by)
+    if not by or any(c not in HALF_STRATA for c in by) or len(set(by)) != len(by):
+        raise ValueError(f"by must contain distinct half-level fields from {HALF_STRATA}")
     keys = ["source", "draw"]
     if reference not in set(t.source):
         raise ValueError("Unknown reference source")
@@ -368,6 +376,8 @@ def compare(trace, reference="observed", by=("inning",)):
                          f"(source, draw) is empty ({sizes})")
     unmatched = t.game_id.nunique() - len(games)
     t = t[t.game_id.isin(games)]
+    if t.groupby("game_id").year.nunique().gt(1).any():
+        raise ValueError("Matched fixture years disagree across sources/draws")
     halves = t.drop_duplicates(keys + HALF)
     ref = halves[halves.source.eq(reference)].drop_duplicates(HALF)
     ref_set = set(map(tuple, ref[HALF].to_numpy()))
@@ -383,12 +393,17 @@ def compare(trace, reference="observed", by=("inning",)):
             v = tuple(stratum[h])
             miss.append((source, draw, *h, "extra", (v[0] if len(v) == 1 else v) in strata))
     omissions = pd.DataFrame(miss, columns=keys + HALF + ["status", "referenced"])
-    f = _flows(t)
+    f = _flows(t, by)
     c = _components(f, ["source"] + by).set_index(["source"] + by + ["depth"])
-    # Strata without reference halves have no denominator: drop them rather than emit
-    # NaN rows that downstream sums would treat as zero. Their halves stay in omissions.
-    c = c[c.reset_index().set_index(by).index.isin(expected.index)]
+    # Reference strata define the denominator. Include every source at each of
+    # these strata/depths, even a source with no referenced starts at all.
+    # Unreferenced extras have no denominator and remain in omissions only.
     draws = t.groupby("source").draw.nunique()
+    groups = [(g,) if len(by) == 1 else g for g in expected.index]
+    grid = pd.MultiIndex.from_tuples(
+        [(source, *g, depth) for source in draws.index for g in groups for depth in DEPTHS],
+        names=["source"] + by + ["depth"])
+    c = c.reindex(grid, fill_value=0)
     denom = (c.index.get_level_values("source").map(draws).to_numpy()
              * expected.reindex(c.reset_index().set_index(by).index).to_numpy())
     cols = ["entries"] + COMPONENTS

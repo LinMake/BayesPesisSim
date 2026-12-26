@@ -115,3 +115,91 @@ Early loses depth 5 to an earlier third out; Jump loses depths 5 and 7 to a jump
 Observed rows: `trace(late_order.history(out, data).assign(source="observed", draw=0))` supplies every required column (`year, slot, runs, made, outs, s, end` and the keys). A verified marker distance can be passed as `skip = gap.where(marked)`; leave it missing otherwise. Use the full panel, not the `clean` subset, so that quarantine is applied here.
 
 Simulated rows need counters the simulator does not export today. `LateOrder.record_slots` only receives `slots[..., 1983:]` summed by `left` (`n, out, terminal, score, extension, joker, jump, links, returns`). Either export per-appearance rows from `conditional.turn` for a fixed subset of fixtures and draws (game_id, period, inning, turn, appearance, slot, runs, outs added, pre-turn state and a final-row ending code: terminal, winning chase, clock stop or appearance cap), or add per-(inning, left) accumulators for: first entries vs revisits; departures by next `left` (12 x 12) and by termination cause (third out, winning, explicit stop, censored at 150 appearances); downward moves by skip vs pair reset; pair resets at zero capacity; joker-only turns; and halves started and halves played per fixture/inning/turn so omitted replies can be counted. The aggregate CSVs in `docs/studies/late-results` cannot supply these and must not be used to invent turns.
+
+## Round 3: complete reference support and half-level grouping
+
+The reference halves define the denominator, not the available simulated starts.
+Previously, if a matched fixture had only observed inning 0 and only simulated
+inning 1, filtering unreferenced strata removed the simulated source completely and
+the comparison raised KeyError. Compare now builds a complete
+(source, referenced stratum, depth) grid. A **referenced** stratum with zero
+simulated starts reports zero entries and the corresponding negative started
+component. An **unreferenced** extra stratum remains in omissions, with
+referenced=False, and does not receive a fabricated rate. These are different
+cases.
+
+The comparison supports half-constant grouping by year, period, inning and turn
+(in any distinct nonempty combination). For example:
+
+```python
+import pandas as pd
+from pesisresearch.rotation_exposure import trace, compare
+
+rows = pd.DataFrame([
+    dict(source=source, draw=draw, game_id=1, year=2025, period=1, inning=3,
+         turn=turn, appearance=1, slot=1, runs=0, made=3, outs=0, s=0,
+         end="three_outs")
+    for source, draw, turn in [
+        ("observed", 0, 0), ("observed", 0, 1),
+        ("M", 0, 0), ("M", 1, 0), ("M", 1, 1)]
+])
+c, omissions = compare(trace(rows), by=("year", "period", "inning", "turn"))
+print(c.loc[c.depth.eq(12), ["turn", "reference", "value", "delta", "started", "residual"]])
+assert c.residual.abs().max() < 1e-12
+assert omissions.status.tolist() == ["missing"]
+```
+
+At depth 12 the opening half has zero difference, while the reply has reference
+100, simulated 50, delta -50 and started -50 (one of two draws omitted it).
+The residual is zero. Match years must agree across sources and draws for a
+matched fixture. This is a structural diagnostic, not model training.
+
+### Two-out continuation review on private traces
+
+Outs, base occupancy, prior runs, appearance and pre-play score margin change
+within a half. Do **not** pass these fields to compare: conditioning a flow
+identity on a changing state without tracking transitions into and out of that
+state is invalid. The API now explicitly rejects these groupings with a clear
+ValueError instead of a KeyError. Use a separate appearance-level rate table
+for the local study in issue #30 instead.
+
+The local reviewer should retain the full raw trace and join any additional
+pre-turn state (e.g. batting-side score margin or terminal transition code) by
+the unique (source, draw, game_id, period, inning, turn, appearance) key;
+trace intentionally retains only its defined columns. Confirm data from the
+same pinned 898-fixture panel, four streams x 32 draws, and a complete manifest
+of expected fixtures and draws. Entirely absent draws cannot be inferred from
+appearance rows alone. Report the quarantined suffixes and unresolved outcomes
+separately rather than treating them as definite third outs or excluding them
+unreported.
+
+For the next non-scoring continuation diagnostic:
+- In regulation fourth innings, focus on two outs, appearances 4-5, then
+  repeat at 6-7 as an adjacent-state comparison. Stratify by opening/reply,
+  base mask, slot group, depth and score margin (ahead, tied/down 1-2, down 3+),
+  using only pre-play state. Use pooled strata first; finer margins/year are
+  prespecified sensitivity with missing-support counts.
+- On observed and simulated rows separately, count eligible appearances,
+  verified third outs or simulated terminal codes (keep the labels distinct),
+  winning replies, clock stops, unknown/unresolved outcomes, and scoring versus
+  non-scoring continuations. For non-scoring continuations with known successor,
+  record next base mask and next outs. Never reconstruct a missing successor
+  from later outcomes or equate simulator state 24 with verified third outs.
+- Standardize each source's conditional outcome-category rates to the same
+  observed pre-play state mixture on shared support; retain observed and
+  simulated denominators and excluded counts. Report absolute differences by
+  category, then paired stream stability and match-date resampling uncertainty.
+  Changing state distributions and transition probabilities are separate
+  mechanisms; an observed discrepancy is not by itself a causal defense or
+  batter effect. Compare non-scoring continuation categories across margins
+  before proposing any adjustment to the terminal kernel.
+- Keep the paired trace parity and existing full historical forecast validation
+  separate; never use reduced trace draws as the full 10,000-trial forecast.
+  No historical results or simulator correction are claimed by this diagnostic PR.
+
+Run in the existing pinned project environment from a disposable checkout:
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+python -m unittest discover -s tests -p test_rotation_exposure.py -v
+python -m unittest discover -s tests
+```

@@ -347,5 +347,48 @@ class CompareTests(unittest.TestCase):
         np.testing.assert_allclose(c.residual, 0, atol=1e-12)
 
 
+    def test_entire_source_without_referenced_starts(self):
+        d = pd.concat([half([1], made=[3], end="three_outs"),
+                       half([1], made=[3], end="three_outs", source="M", inning=1)])
+        c, omissions = compare(trace(d))
+        self.assertEqual(len(c), 12)
+        self.assertEqual(set(c.inning), {0})
+        self.assertEqual(c.loc[c.depth.eq(12), "value"].item(), 0)
+        self.assertEqual(c.loc[c.depth.eq(12), "delta"].item(), -100)
+        self.assertEqual(c.loc[c.depth.eq(12), "started"].item(), -100)
+        np.testing.assert_allclose(c.residual, 0)
+        self.assertEqual(omissions[["source", "inning", "status", "referenced"]].values.tolist(),
+                         [["M", 0, "missing", True], ["M", 1, "extra", False]])
+
+    def test_half_level_turn_period_year_comparison(self):
+        rows = [half([1], made=[3], inning=3, period=1, turn=0),
+                half([1], made=[3], inning=3, period=1, turn=1)]
+        for draw in (0, 1):
+            rows.append(half([1], made=[3], inning=3, period=1, turn=0, source="M", draw=draw))
+        rows.append(half([1], made=[3], inning=3, period=1, turn=1, source="M", draw=1))
+        c, omissions = compare(trace(pd.concat(rows)),
+                               by=("year", "period", "inning", "turn"))
+        self.assertEqual(len(c), 24)
+        depth12 = c[c.depth.eq(12)].set_index("turn")
+        self.assertEqual(depth12.loc[0, "delta"], 0)
+        self.assertEqual(depth12.loc[1, "delta"], -50)
+        self.assertEqual(depth12.loc[1, "started"], -50)
+        np.testing.assert_allclose(c.residual, 0)
+        self.assertEqual(omissions.status.tolist(), ["missing"])
+
+    def test_appearance_level_fields_cannot_partition_halves(self):
+        t = trace(pd.concat([half([1], made=[3]), half([1], made=[3], source="M")]))
+        for by in (("inning", "outs"), ("inning", "prior"), ("inning", "inning"), ()):
+            with self.subTest(by=by), self.assertRaisesRegex(ValueError, "half-level"):
+                compare(t, by=by)
+        pd.testing.assert_frame_equal(compare(t, by="inning")[0], compare(t)[0])
+
+    def test_matched_fixture_year_disagreement_raises(self):
+        t = trace(pd.concat([half([1], made=[3], year=2025),
+                             half([1], made=[3], year=2026, source="M")]))
+        with self.assertRaisesRegex(ValueError, "fixture years disagree"):
+            compare(t, by=("year", "inning"))
+
+
 if __name__ == "__main__":
     unittest.main()
