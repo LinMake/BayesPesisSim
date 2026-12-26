@@ -48,8 +48,9 @@ def entries(rows):
     category[t.quarantined] = "quarantined"
     category[continuation] = "other_scoreless"
     category[continuation & t.runs.gt(0)] = "scoring_continuation"
-    category[continuation & t.runs.eq(0) & t.next_mask.eq(3).fillna(False)] = "first_second"
-    category[continuation & t.runs.eq(0) & t.next_mask.eq(0).fillna(False)] = "empty"
+    scoreless = continuation & t.runs.eq(0)
+    category[(scoreless & t.next_mask.eq(3)).to_numpy(dtype=bool, na_value=False)] = "first_second"
+    category[(scoreless & t.next_mask.eq(0)).to_numpy(dtype=bool, na_value=False)] = "empty"
     t["category"] = category
     eligible = t.inning.eq(3) & t.turn.eq(1) & t.s.eq(17) & t.appearance.between(5, 8)
     return t.loc[eligible].reset_index(drop=True)
