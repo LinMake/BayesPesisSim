@@ -2,6 +2,12 @@
 
 Bayesian match reconstruction and simulation for Miesten Superpesis. The first release covers summer matches in 2021–2026. It includes a historical match reader, event audit, rolling model fits, three forecasting approaches and an optional betting backtest. The simulator has no dependency on the Siamese network.
 
+## Experiment workflow
+
+[Project status](PROJECT_STATUS.md) · [Experiment ledger](EXPERIMENTS.csv) · [Run and publish](docs/workflow.md)
+
+From Git Bash use `./run.cmd`, review the summary with `./publish.cmd --dry-run`, then use `./publish.cmd` to push a results branch. Existing completed runs can be collected without recomputing. These studies require the private research workspace.
+
 ## Start here
 
 Use Python 3.10 in a fresh virtual environment. From the checkout root in PowerShell, run
