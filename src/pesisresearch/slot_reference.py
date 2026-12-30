@@ -6,20 +6,49 @@ from scipy.special import expit, logit
 
 BASE = ["player", "mask"]
 ROLE = BASE + ["role"]
-MODELS = ["execution", "blind", "count_only", "role_aware", "residual"]
+CONTROLS = ["execution", "blind", "count_only", "role_aware"]
+METHODS = ["residual", "fisher"]
+MODELS = CONTROLS + METHODS
+ANNUAL = {2023: 22717, 2024: 23934, 2025: 23617, 2026: 23368}
 
 
-def _fit(history, keys):
-    # One Fisher step with 30 neutral Bernoulli observations of prior information.
-    g = history.groupby(keys, sort=False).agg(
+def _check_panel(d):
+    evaluation = d[d.year >= 2023]
+    if len(evaluation) != 93636 or evaluation.game_id.nunique() != 898:
+        raise ValueError("Expected 93,636 evaluation rows across 898 games")
+    if evaluation.year.value_counts().to_dict() != ANNUAL:
+        raise ValueError(f"Expected annual evaluation counts {ANNUAL}")
+
+
+def _fit(history):
+    roles = history.groupby(ROLE, observed=True).agg(
         n=("success", "size"), error=("error", "sum"), info=("info", "sum"))
-    g["shift"] = g.error / (g["info"] + 30 * .25)
-    return g
+    groups = roles.groupby(level=BASE, observed=True)
+    n = roles.n
+    weight = n / (n + 30)
+    mean_error = roles.error / n
+
+    def total(values):
+        return values.groupby(level=BASE, observed=True).transform("sum")
+
+    # Center before shrinkage so sum(n * delta) vanishes even for unequal support.
+    center = total(n * weight * mean_error) / total(n * weight)
+    roles["delta"] = 4 * weight * (mean_error - center)
+
+    # Original sensitivity centers after a penalized Fisher step.
+    step = roles.error / (roles["info"] + 7.5)
+    roles["fisher_delta"] = step - total(n * step) / total(n)
+    terms = ["delta", "fisher_delta"]
+    roles.loc[groups.n.transform("size") == 1, terms] = 0.
+    blind = 4 * groups.error.sum() / (groups.n.sum() + 30)
+    return roles[terms], blind.rename("calibration")
 
 
-def predict(rows):
-    """Require one precomputed prior-season forecast per confirmed opportunity."""
-    d = rows.copy().reset_index(drop=True)
+def predict(rows, *, full_panel=True):
+    """Use full_panel=False only for small synthetic fixtures."""
+    columns = ["event", "player", "game_id", "year", "trained_through", "mask",
+               "slot", "success", "execution", "count_only", "role_aware"]
+    d = rows[columns].copy().reset_index(drop=True)
     if d.empty or d[["event", "player", "game_id"]].isna().any().any() or d.event.duplicated().any():
         raise ValueError("Require identified, unique events")
     for col in ["year", "trained_through", "mask", "slot", "success"]:
@@ -37,6 +66,8 @@ def predict(rows):
         need = d.year.ge(2023) | (col == "execution")
         if not d.loc[need, col].between(0, 1, inclusive="neither").all():
             raise ValueError(col)
+    if full_panel:
+        _check_panel(d)
     d["role"] = d.slot.clip(upper=10)
     d["error"] = d.success - d.execution
     d["info"] = d.execution * (1 - d.execution)
@@ -48,16 +79,12 @@ def predict(rows):
             continue
         if set(h.year) != set(range(2022, year)):
             raise ValueError("Missing prior fold")
-        roles = _fit(h, ROLE)
-        grouped = roles.groupby(level=BASE)
-        roles["weighted"] = roles.n * roles["shift"]
-        roles["delta"] = roles["shift"] - grouped.weighted.transform("sum") / grouped.n.transform("sum")
-        roles.loc[grouped.n.transform("size") == 1, "delta"] = 0.
-        blind = _fit(h, BASE)["shift"].rename("calibration")
-        x = test.join(roles[["delta"]], on=ROLE).join(blind, on=BASE)
+        shifts, blind = _fit(h)
+        x = test.join(shifts, on=ROLE).join(blind, on=BASE)
         x["support"] = np.select([x.calibration.isna(), x.delta.isna()],
                                  ["new_base", "new_role"], "seen")
-        for model, term in [("blind", "calibration"), ("residual", "delta")]:
+        for model, term in [("blind", "calibration"), ("residual", "delta"),
+                            ("fisher", "fisher_delta")]:
             x[term] = x[term].fillna(0.)
             x[model] = x.execution.copy()
             use = x[term].ne(0)
@@ -75,16 +102,21 @@ def report(predictions):
         for support, x in [("all", fold), *fold.groupby("support")]:
             p = x[MODELS].clip(1e-15, 1 - 1e-15)
             loss = -np.log(p).mul(x.success, axis=0) - np.log1p(-p).mul(1-x.success, axis=0)
-            diff = loss.rsub(loss.residual, axis=0)
-            sums = diff.sub(diff.mean()).groupby(x.game_id).sum()
-            g = len(sums)
-            half = 1.96 * sums.std() * np.sqrt(g) / len(x)
-            for m in MODELS:
-                delta = diff[m].mean()
-                results.append(dict(year=year, support=support, model=m, n=len(x), games=g,
-                                    log_loss=loss[m].mean(), brier=((p[m]-x.success)**2).mean(),
-                                    calibration=p[m].mean()-x.success.mean(), delta=delta,
-                                    low=delta-half[m], high=delta+half[m]))
+            scores = loss.mean()
+            brier = p.sub(x.success, axis=0).pow(2).mean()
+            calibration = p.mean() - x.success.mean()
+            for method in METHODS:
+                diff = loss.rsub(loss[method], axis=0)
+                means = diff.mean()
+                sums = diff.sub(means).groupby(x.game_id, observed=True).sum()
+                g = len(sums)
+                half = 1.96 * sums.std() * np.sqrt(g) / len(x)
+                for m in MODELS:
+                    delta = means[m]
+                    results.append(dict(
+                        year=year, support=support, method=method, model=m, n=len(x), games=g,
+                        log_loss=scores[m], brier=brier[m], calibration=calibration[m],
+                        delta=delta, low=delta-half[m], high=delta+half[m]))
     return pd.DataFrame(results)
 
 
