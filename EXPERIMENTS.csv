@@ -1,0 +1,6 @@
+run_id,experiment,stage,model,parameter,n,log_loss,brier,reset_eur,continuous_eur,result
+RunnerUncertaintyComparison_20261227T082824307891Z,uncertainty,matches,FinishRunnerU05,scale=0.5,900,0.540013,0.182493,30.50,19.37,No clear improvement over FinishRunner (#30 8115934746)
+PlayerSplitComparison_20261227T091809521074Z,player_split,matches,Execution,unshrunk_transfer,900,0.539686,0.182353,-41.48,-64.46,Best pooled log loss in split study but worse in 2026 (#30 8116774364)
+SecondSelectComparison_20261230T140522247864Z,second_only,matches,SecondOnly,mask=2,900,0.539927,0.182454,-21.53,-39.03,Inconclusive match effect (#30 8223521523)
+RoleShrinkComparison_20261230T160303999770Z,role,matches,RoleAware,half_weight=30,900,0.5398641097013086,0.18246770785625,47.60199822583451,29.68620776276269,Reproduced original run and merged in PR #34
+Partial_20261230T161111295336Z,partial,opportunities,Partial,alpha=0.5,93636,0.6594653117931042,0.23352226222771716,,,Delta vs CountOnly 0.00002850 [5.233350565030165e-06 to 5.085355041514264e-05]
