@@ -13,11 +13,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 LAB = Path(os.environ.get("PESIS_LAB", ROOT.parent / "Pesapallo/issue30/outputs")).resolve()
 QUEUE = ROOT / "outputs" / "ready"
-PREFIX = {"partial": "Partial", "role": "RoleShrinkComparison"}
+PREFIX = {"residual": "Residual", "partial": "Partial", "role": "RoleShrinkComparison"}
 SUMMARY = "model,loss,brier,bets,2025,2026,reset,continuous,drawdown,no_top5,positive,median"
 SENSITIVITY = "model,edge,year,bets,profit"
 COMPARISON = "metric,year,n,games,base,plus,delta,lo,hi,brier_base,brier_plus,reference,alpha"
 SCHEMAS = {
+    "residual": {"comparison.csv": COMPARISON.removesuffix("alpha")+"strength,adjusted"},
     "partial": {"comparison.csv": COMPARISON},
     "role": {"role_summary.csv": SUMMARY, "role_sensitivity.csv": SENSITIVITY},
 }
@@ -46,10 +47,14 @@ def kind(rid):
 
 
 def source(name):
+    if name == "residual":
+        return ROOT / "outputs" / "residual"
     return LAB / "partial_pool" if name == "partial" else ROOT / "outputs"
 
 
 def runner(name):
+    if name == "residual":
+        return ROOT / "experiments/residual.py"
     return LAB / "partial_pool/compare.py" if name == "partial" else ROOT / "outputs/role.py"
 
 
@@ -70,10 +75,12 @@ def numbers(row, exclude=()):
                     and math.isfinite(float(value)), f"Invalid number in {key}")
 
 
-def validate_partial(rows):
+def validate_partial(rows, residual=False):
     sizes = {"all": 93636, "2023": 22717, "2024": 23934, "2025": 23617, "2026": 23368,
              "role_new": 12879, "role_few": 31346, "role_established": 41642}
     refs = ("Execution", "CountOnly", "RoleAware")
+    if residual:
+        refs += ("Blind",)
     expected = set(itertools.product(sizes, refs))
     seen = {}
     for r in rows:
@@ -81,17 +88,34 @@ def validate_partial(rows):
         key = (r["year"], r["reference"])
         require(key in expected, "Unexpected or repeated comparison")
         expected.remove(key)
-        require(r["metric"] == "Partial" and float(r["alpha"]) == .5, "Wrong pilot")
+        if residual:
+            require(r["metric"] == "Residual" and int(r["strength"]) == 30, "Wrong study")
+            require(0 <= int(r["adjusted"]) <= int(r["n"]), "Invalid coverage")
+            if key[0] == "role_new":
+                require(int(r["adjusted"]) == 0, "New role lost baseline")
+                if key[1] == "Execution":
+                    require(float(r["delta"]) == 0 and r["base"] == r["plus"]
+                            and r["brier_base"] == r["brier_plus"], "Unseen slot changed")
+            if key[0] == "all":
+                require(int(r["adjusted"]) > 0, "No supported role contrasts")
+        else:
+            require(r["metric"] == "Partial" and float(r["alpha"]) == .5, "Wrong pilot")
         require(int(r["n"]) == sizes[key[0]] and 0 < int(r["games"]) <= 898, "Wrong sample")
         require(float(r["lo"]) <= float(r["hi"]) and
                 math.isclose(float(r["plus"])-float(r["base"]), float(r["delta"]), abs_tol=1e-10),
                 "Inconsistent log loss comparison")
         for field in ("base", "plus", "brier_base", "brier_plus"):
             require(0 <= float(r[field]) <= (1 if "brier" in field else 100), "Invalid score")
-        values = (r["games"], r["plus"], r["brier_plus"])
+        values = (r["games"], r["plus"], r["brier_plus"], r.get("adjusted"))
         require(seen.setdefault(key[0], values) == values, "Candidate varies across references")
     require(not expected, "Incomplete comparisons")
-    return next(r for r in rows if r["year"] == "all" and r["reference"] == "CountOnly")
+    if residual:
+        require(sum(int(seen[str(y)][3]) for y in range(2023,2027)) == int(seen["all"][3]),
+                "Coverage differs across folds")
+        require(int(seen["role_few"][3]) + int(seen["role_established"][3])
+                == int(seen["all"][3]), "Coverage differs across support groups")
+    primary = "Execution" if residual else "CountOnly"
+    return next(r for r in rows if r["year"] == "all" and r["reference"] == primary)
 
 
 def validate_role(summary, sensitivity):
@@ -127,10 +151,34 @@ def validate_role(summary, sensitivity):
 
 def validate(folder, name):
     tables = [load_table(folder/file, header) for file, header in SCHEMAS[name].items()]
-    return validate_partial(*tables) if name == "partial" else validate_role(*tables)
+    if name == "role":
+        return validate_role(*tables)
+    return validate_partial(*tables, residual=name == "residual")
+
+
+def residual_inputs():
+    from itertools import chain
+    files = [runner("residual"), LAB/"player_context/context.py",
+             LAB/"player_context/split_effects.csv", LAB/"player_context/role_events.csv",
+             LAB/"match_sim/value/states.parquet", LAB/"integrity/events.parquet"]
+    plays = sorted((LAB/"reconstruction/plays").glob("202[1-6]*parquet"))
+    require({p.name[:4] for p in plays} == set(map(str,range(2021,2027))), "Missing replay years")
+    hashes = {p.name:sha(p) for p in chain(files,plays)}
+    require(hashes["split_effects.csv"]=="f6c6036170b7775853040707f44dabb20b1bacd7baebfc7582a8e3f57f850fd8"
+            and hashes["role_events.csv"]=="8bc18e59888ef0f4e06301dd6e115a6c303d59a86d28b6fdfc613429d8f59a5f",
+            "Frozen execution inputs differ from the partial pilot")
+    require(hashes["context.py"]=="8f6ba3dc2cbb3a1308faa8ad4f6384cca70e82bbcbac5879612e2839cd153470",
+            "Review changed private context loader before running")
+    return hashes
 
 
 def provenance(name, folder):
+    if name == "residual":
+        rows = load_table(folder/"inputs.csv", "file,sha256")
+        hashes = residual_inputs()
+        require(len(rows) == len(hashes) and {r["file"]:r["sha256"] for r in rows} == hashes,
+                "Residual inputs changed")
+        return sha(folder/"inputs.csv")
     if name == "partial":
         names = {"pooling.py","compare.py","execution26_conditional.py","context.py",
                  "split_effects.csv","role_counts.csv","role_events.csv"}

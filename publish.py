@@ -26,6 +26,9 @@ def select(rid):
 
 
 def registry_row(rid, name, r):
+    if name == "residual":
+        return [rid,name,"opportunities","Residual","strength=30",r["n"],r["plus"],r["brier_plus"],
+                "","","Delta vs Execution %.8f [%s to %s]" % (float(r["delta"]),r["lo"],r["hi"])]
     if name == "partial":
         return [rid,name,"opportunities","Partial","alpha=0.5",r["n"],r["plus"],r["brier_plus"],
                 "","","Delta vs CountOnly %.8f [%s to %s]" % (float(r["delta"]),r["lo"],r["hi"])]
@@ -46,11 +49,12 @@ def files_for(name, source, row, meta):
     start, end = "<!-- run-start -->", "<!-- run-end -->"
     w.require(status.count(start) == status.count(end) == 1 and status.index(start)<status.index(end),
               "Missing status markers")
-    detail = (f"Opportunity log loss {float(row['plus']):.6f}, change vs CountOnly "
-              f"{float(row['delta']):+.6f}. No match or bankroll evaluation." if name == "partial"
+    ref = "Execution" if name == "residual" else "CountOnly"
+    detail = (f"Opportunity log loss {float(row['plus']):.6f}, change vs {ref} "
+              f"{float(row['delta']):+.6f}. No match or bankroll evaluation." if name != "role"
               else f"RoleAware match log loss {float(row['loss']):.6f}, continuous profit "
-                   f"Ã¢â€šÂ¬{float(row['continuous']):.2f}.")
-    latest = f"\n[{rid}](results/{rid}/) Ã‚Â· {detail} Review with issue #30 before promotion.\n"
+                   f"€{float(row['continuous']):.2f}.")
+    latest = f"\n[{rid}](results/{rid}/) · {detail} Review with issue #30 before promotion.\n"
     status = status.split(start)[0] + start + latest + end + status.split(end)[1]
     result = {"EXPERIMENTS.csv": buf.getvalue(), "PROJECT_STATUS.md": status}
     for file in w.SCHEMAS[name]:
@@ -108,7 +112,7 @@ def publish(rid=None, dry=False):
         w.require(w.git("for-each-ref","--format=%(objectname)","refs/workflow/bootstrap")==base
                   and w.git("rev-parse","HEAD^")==main,
                   "Start from current origin/main. Sync your checkout before publishing.")
-        print("Also includes the local workflow setup commit",base)
+        print("Also includes the local experiment setup commit",base)
         print(w.git("diff","--name-only",main,base))
     if dry:
         print("Preview only. No commit or push.")

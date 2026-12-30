@@ -9,11 +9,13 @@ Check the remote is LinMake/BayesPesisSim. The adjacent Pesapallo repository is 
 ## Ownership
 - The user runs historical analyses, simulations and bankroll jobs and pushes results.
   Supply exact Git Bash commands. Do not monitor, wait for or rerun those jobs unless asked.
-- The assistant designs experiments, writes code, runs lightweight checks, interprets
+- The lead assistant designs experiments, reviews code, runs lightweight checks, interprets
   completed output and handles PRs, reviews and issue #30. Record meaningful decisions
   there. Merge only with authorization and satisfied repository checks.
-- Get the user's permission each time before delegating. If available, assign a bounded
-  task first, specify outputs and write scope, and review the work.
+- Get the user's permission each time before delegating. When authorized, assign the
+  supporting agent most implementation and test work first. Specify deliverables, files,
+  constraints and acceptance criteria. The lead reviews, integrates and verifies its work
+  and takes on implementation when no agent is available.
 - Preserve local edits and archived snapshots. Never push to main or bypass repository rules.
   Use a separate branch and PR. Never publish raw observations, private odds, local paths,
   credentials, player-level extracts or per-game ledgers.

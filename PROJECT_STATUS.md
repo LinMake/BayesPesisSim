@@ -6,15 +6,15 @@ TrackRun2 remains the default. The user runs analyses and publishes results.
 
 ## Latest registered run
 <!-- run-start -->
-[Partial_20261230T161111295336Z](results/Partial_20261230T161111295336Z/) Ã‚Â· Opportunity log loss 0.659465, change vs CountOnly +0.000029. No match or bankroll evaluation. Review with issue #30 before promotion.
+[Residual_20261230T194314108220Z](results/Residual_20261230T194314108220Z/) · Opportunity log loss 0.660264, change vs Execution +0.000883. No match or bankroll evaluation. Review with issue #30 before promotion.
 <!-- run-end -->
 
 ## Research decision
 The half-credit pilot tests partial pooling on confirmed opportunities. It gives
 full weight to earlier chances in the same slot and half weight to other slots
 for that player and base situation. Regular slots are distinct and jokers share a role.
-The completed local pilot improves on exact-slot shrinkage but trails CountOnly.
-Hold off on large match simulations. Next investigate whether keeping the general
+The pilot merged in [PR #35](https://github.com/LinMake/BayesPesisSim/pull/35) improves on exact-slot shrinkage but trails CountOnly.
+Hold off on large match simulations. The current residual pilot tests whether keeping the general
 player effect and shrinking only the slot-specific residual preserves transferable skill.
 Use prior-season estimates and evaluate new slots separately.
 
@@ -28,5 +28,5 @@ Use prior-season estimates and evaluate new slots separately.
   Historical x zones were repeatable without clear incremental execution accuracy.
 - Local adapters require the private research workspace. The role study uses a pinned
   PR #28 engine. This repository alone cannot rebuild the private archive.
-- Current reproducible pilot is partial. Check for an already collected run with
+- Current pilot is residual. Run `./run.cmd` from the prepared study branch. Check for an already collected run with
   `python publish.py --dry-run` before starting another run.
