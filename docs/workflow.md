@@ -7,7 +7,8 @@ and `publish.cmd`. With Python 3.9–3.11 on PATH, `python run.py` and
 
 ## Normal cycle
 
-Start from an updated main after the preceding PR is merged. Check for pending
+On a prepared study branch skip the first two commands and stay on that branch.
+Otherwise start from an updated main after the preceding PR is merged. Check for pending
 results before launching costly work. A ready run can go directly to preview.
 
 ```bash
@@ -32,8 +33,8 @@ and receipt under `results/<run_id>/`, appends one EXPERIMENTS.csv row and
 refreshes only the latest-run block of PROJECT_STATUS.md. It verifies the
 committed diff before pushing to `results/<run_id>`. Your working branch
 stays put. The status and ledger changes appear there after merging and syncing.
-The first publication from the setup branch also includes the local workflow
-commit identified by refs/workflow/bootstrap. Preview lists its files separately.
+Publication from an assistant-prepared study branch also includes its single local
+setup commit identified by refs/workflow/bootstrap. Preview lists its files separately.
 
 ## Choose or recover a run
 
@@ -53,14 +54,14 @@ commit identified by refs/workflow/bootstrap. Preview lists its files separately
 
 ## Private prerequisites
 
-This is a launcher for the two current local studies. A Git clone alone does
-not include their source adapters, frozen inputs or data. The default private
+This launcher supports three studies. The private historical inputs and legacy adapters are outside Git. The default private
 lab is the sibling `Pesapallo/issue30/outputs`. Override with PESIS_LAB for the
-partial pilot. Set PESIS_PYTHON to the full interpreter path if needed.
+partial and residual pilots. Set PESIS_PYTHON to the full interpreter path if needed.
 Keep the existing directory structure for the role launcher.
 
 | Study | Local entry point | Public tables |
 |---|---|---|
+| residual | experiments/residual.py and private player_context inputs | comparison.csv |
 | partial | Lab partial_pool/compare.py, pooling.py and player_context inputs | comparison.csv |
 | role | Checkout outputs/role.py, lab review28 pinned engine and snapshots | role_summary.csv, role_sensitivity.csv |
 
@@ -79,3 +80,36 @@ the experiment was evaluated at opportunity level only.
 
 Run workflow tests with `python -m unittest discover -s tests -p test_workflow.py`.
 The Git integration test restricts transport to temporary local files.
+
+## Centered role residual pilot
+
+Run `./run.cmd` on the prepared branch, or select `--experiment residual`.
+The historical study is user-operated. It writes one timestamped directory
+under outputs/residual. Run `./publish.cmd --dry-run` and review the table,
+then `./publish.cmd` to submit the study code and aggregates together.
+
+Keep the Execution player × starting-mask offset fixed. Fit the 2022 forecast
+using 2021 records to initialize the error history. For each 2023–26 season use
+only errors from earlier out-of-season forecasts. Regular positions have
+separate roles and joker positions share one. For each player and base mask
+let r be a slot's mean observed minus predicted execution rate and n its
+historical confirmed chances. Use w = n/(n+30). Center r using the weighted
+average c across that player's slots with weights n × w. Add 4 × w × (r − c)
+on the log-odds scale. This is a conservative single score step using 0.25
+as the upper bound on Bernoulli variance. Corrections sum to zero weighted
+by historical exposures on the log-odds scale. Unseen slots and histories
+with one role keep Execution. Player substitutions and labels are observed
+for this event diagnostic, so pregame lineups still need separate testing.
+
+The 32 rows compare with Execution (primary), Blind (pooled error correction
+ignoring slots), CountOnly and RoleAware. Negative loss differences favor
+Residual. Report how many predictions changed. Check results by year, new
+slots, sparse slots and established slots. Use paired game intervals. New
+slots should match Execution exactly. Require evidence beyond role-blind
+calibration before committing to match and bankroll simulations.
+
+The ignored run directory also holds slot_input_private.csv for the independent
+[slot diagnostic](https://github.com/LinMake/BayesPesisSim/pull/36).
+Keep that file local. Only comparison.csv and a hash receipt are published
+with the tracked experiment documentation. The separate reference currently
+uses a different information penalty and centering rule.
