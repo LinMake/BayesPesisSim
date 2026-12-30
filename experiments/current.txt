@@ -1,1 +1,1 @@
-residual
+slot

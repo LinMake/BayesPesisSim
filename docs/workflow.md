@@ -113,3 +113,18 @@ The ignored run directory also holds slot_input_private.csv for the independent
 Keep that file local. Only comparison.csv and a hash receipt are published
 with the tracked experiment documentation. The separate reference currently
 uses a different information penalty and centering rule.
+
+## Slot verification (#36)
+
+On the prepared study branch run `./run.cmd`, preview with `./publish.cmd --dry-run`
+and publish with `./publish.cmd`. The check needs the original private CSV under
+`outputs/residual/Residual_20261230T194314108220Z/` and the reference module
+from 83030b242914e8c6f0a3ebe02a62442246740f58 under `PESIS_LAB/verify36-code`
+or the project root. Both inputs are fingerprinted.
+
+Compare Residual and Blind by event, then require annual and pooled primary
+point estimates to agree with #38 within 1e-12. The Fisher variant is exploratory.
+Intervals here use game-clustered normal errors. #38 used a paired game bootstrap.
+Support breakdowns stay local because history definitions differ. Only the 40
+annual and pooled comparisons and receipt can leave the output directory.
+This study produces no match odds or bankroll estimates.

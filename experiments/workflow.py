@@ -13,11 +13,16 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 LAB = Path(os.environ.get("PESIS_LAB", ROOT.parent / "Pesapallo/issue30/outputs")).resolve()
 QUEUE = ROOT / "outputs" / "ready"
-PREFIX = {"residual": "Residual", "partial": "Partial", "role": "RoleShrinkComparison"}
+SLOT_ID = "Residual_20261230T194314108220Z"
+SLOT_PANEL = ROOT/"outputs"/"residual"/SLOT_ID/"slot_input_private.csv"
+SLOT_ARCHIVE = ROOT/"results"/SLOT_ID/"comparison.csv"
+SLOT_REFS = {"execution":"Execution", "blind":"Blind", "count_only":"CountOnly", "role_aware":"RoleAware"}
+PREFIX = {"slot":"SlotCheck", "residual": "Residual", "partial": "Partial", "role": "RoleShrinkComparison"}
 SUMMARY = "model,loss,brier,bets,2025,2026,reset,continuous,drawdown,no_top5,positive,median"
 SENSITIVITY = "model,edge,year,bets,profit"
 COMPARISON = "metric,year,n,games,base,plus,delta,lo,hi,brier_base,brier_plus,reference,alpha"
 SCHEMAS = {
+    "slot": {"comparison.csv": "method,year,n,games,base,plus,delta,lo,hi,brier_base,brier_plus,reference"},
     "residual": {"comparison.csv": COMPARISON.removesuffix("alpha")+"strength,adjusted"},
     "partial": {"comparison.csv": COMPARISON},
     "role": {"role_summary.csv": SUMMARY, "role_sensitivity.csv": SENSITIVITY},
@@ -47,12 +52,16 @@ def kind(rid):
 
 
 def source(name):
+    if name == "slot":
+        return ROOT/"outputs"/"slot"
     if name == "residual":
         return ROOT / "outputs" / "residual"
     return LAB / "partial_pool" if name == "partial" else ROOT / "outputs"
 
 
 def runner(name):
+    if name == "slot":
+        return ROOT/"experiments/slot_check.py"
     if name == "residual":
         return ROOT / "experiments/residual.py"
     return LAB / "partial_pool/compare.py" if name == "partial" else ROOT / "outputs/role.py"
@@ -149,10 +158,57 @@ def validate_role(summary, sensitivity):
     return next(r for r in summary if r["model"] == "RoleAware")
 
 
+def slot_module():
+    for root in (LAB/"verify36-code", ROOT):
+        path = root/"src/pesisresearch/slot_reference.py"
+        if path.is_file() and sha(path) == "f91a4910006b26937375f9e884cd1b36eee1d9b3eb3ac6786fdb807a9b2eab32":
+            return path
+    raise ValueError("Missing or modified #36 reference. See docs/workflow.md")
+
+
+def slot_inputs():
+    files = [slot_module(), SLOT_PANEL, runner("slot"), runner("residual"), SLOT_ARCHIVE]
+    hashes = {path.name:sha(path) for path in files}
+    require(hashes[SLOT_PANEL.name] == "b68f4a01559cfb36d4a82e7a2bd9f431ec84be957c9891480c1522bfb07f8c90",
+            "Expected the original #38 panel")
+    return hashes
+
+
+def validate_slot(rows):
+    archived = load_table(SLOT_ARCHIVE, SCHEMAS["residual"]["comparison.csv"])
+    old = {(r["year"],r["reference"]):r for r in archived}
+    expected = set(itertools.product(("residual","fisher"), ("all","2023","2024","2025","2026"), SLOT_REFS))
+    candidates = {}
+    for r in rows:
+        key = method, year, ref = r["method"], r["year"], r["reference"]
+        require(key in expected, "Unexpected or duplicate slot comparison")
+        expected.remove(key)
+        numbers(r, ("method","year","reference"))
+        baseline = old[year,SLOT_REFS[ref]]
+        require(all(r[k] == baseline[k] for k in ("n","games")), "Wrong slot sample")
+        fields = ["base","brier_base"]
+        if method == "residual":
+            fields.extend(["plus","brier_plus","delta"])
+        require(all(abs(float(r[k])-float(baseline[k])) <= 1e-12 for k in fields),
+                "Point estimates differ from #38")
+        loss, brier = float(r["plus"]), float(r["brier_plus"])
+        delta = float(r["delta"])
+        require(loss >= 0 and 0 <= brier <= 1 and float(r["lo"]) <= delta <= float(r["hi"])
+                and abs(loss-float(r["base"])-delta) <= 1e-12, "Invalid slot scores")
+        require(candidates.setdefault((method,year),(loss,brier)) == (loss,brier),
+                "Candidate changed between references")
+        if key == ("residual","all","execution"):
+            primary = r
+    require(not expected, "Incomplete slot comparison")
+    return primary
+
+
 def validate(folder, name):
     tables = [load_table(folder/file, header) for file, header in SCHEMAS[name].items()]
     if name == "role":
         return validate_role(*tables)
+    if name == "slot":
+        return validate_slot(*tables)
     return validate_partial(*tables, residual=name == "residual")
 
 
@@ -173,6 +229,10 @@ def residual_inputs():
 
 
 def provenance(name, folder):
+    if name == "slot":
+        manifest = folder/"inputs.json"
+        require(json.loads(manifest.read_text(encoding="utf-8")) == slot_inputs(), "Slot inputs changed")
+        return sha(manifest)
     if name == "residual":
         rows = load_table(folder/"inputs.csv", "file,sha256")
         hashes = residual_inputs()

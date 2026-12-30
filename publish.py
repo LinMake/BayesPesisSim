@@ -26,6 +26,9 @@ def select(rid):
 
 
 def registry_row(rid, name, r):
+    if name == "slot":
+        return [rid,name,"opportunities","Residual","PR36=83030b2",r["n"],r["plus"],r["brier_plus"],
+                "","","Matched #38 primary scores. Fisher sensitivity only."]
     if name == "residual":
         return [rid,name,"opportunities","Residual","strength=30",r["n"],r["plus"],r["brier_plus"],
                 "","","Delta vs Execution %.8f [%s to %s]" % (float(r["delta"]),r["lo"],r["hi"])]
@@ -49,7 +52,7 @@ def files_for(name, source, row, meta):
     start, end = "<!-- run-start -->", "<!-- run-end -->"
     w.require(status.count(start) == status.count(end) == 1 and status.index(start)<status.index(end),
               "Missing status markers")
-    ref = "Execution" if name == "residual" else "CountOnly"
+    ref = "Execution" if name in ("residual","slot") else "CountOnly"
     detail = (f"Opportunity log loss {float(row['plus']):.6f}, change vs {ref} "
               f"{float(row['delta']):+.6f}. No match or bankroll evaluation." if name != "role"
               else f"RoleAware match log loss {float(row['loss']):.6f}, continuous profit "
