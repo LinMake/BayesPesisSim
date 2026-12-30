@@ -6,9 +6,7 @@ TrackRun2 remains the default. The user runs analyses and publishes results.
 
 ## Latest registered run
 <!-- run-start -->
-[Role-aware shrinkage](results/RoleShrinkComparison_20261230T160303999770Z/) ·
-[PR #34](https://github.com/LinMake/BayesPesisSim/pull/34) merged. The rerun matched
-the original pooled forecasts. Annual reset profit €47.60 and continuous profit €29.69.
+[Partial_20261230T161111295336Z](results/Partial_20261230T161111295336Z/) Ã‚Â· Opportunity log loss 0.659465, change vs CountOnly +0.000029. No match or bankroll evaluation. Review with issue #30 before promotion.
 <!-- run-end -->
 
 ## Research decision
