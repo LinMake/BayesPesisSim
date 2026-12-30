@@ -6,7 +6,7 @@ TrackRun2 remains the default. The user runs analyses and publishes results.
 
 ## Latest registered run
 <!-- run-start -->
-[Residual_20261230T194314108220Z](results/Residual_20261230T194314108220Z/) · Opportunity log loss 0.660264, change vs Execution +0.000883. No match or bankroll evaluation. Review with issue #30 before promotion.
+[SlotCheck_20261230T200928734775Z](results/SlotCheck_20261230T200928734775Z/) · Opportunity log loss 0.660264, change vs Execution +0.000883. No match or bankroll evaluation. Review with issue #30 before promotion.
 <!-- run-end -->
 
 ## Research decision

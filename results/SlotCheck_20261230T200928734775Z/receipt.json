@@ -1,0 +1,7 @@
+{
+  "inputs_sha256": "80e6effc2fd5e7861240b1a2d81f90e037a55297f3628cca57ab5c3aa8d5eabd",
+  "run_id": "SlotCheck_20261230T200928734775Z",
+  "tables": {
+    "comparison.csv": "fd675387f2f11cab1ffc8b8884035f857b957491ddbfdf7d1946c86992d082fe"
+  }
+}
